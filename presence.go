@@ -15,6 +15,7 @@ import (
 	laravel "go.laravel.com"
 	"go.laravel.com/config"
 	"go.laravel.com/routing"
+	"go.laravel.com/web"
 )
 
 // Default timing constants matching Tinkerer Club presence and DM typing windows.
@@ -24,6 +25,7 @@ const (
 	DefaultHeartbeatInterval  = 20 * time.Second
 	DefaultTypingTTL          = 7 * time.Second
 	DefaultKeepAlive          = 15 * time.Second
+	DefaultWriteTimeout       = 15 * time.Second
 	DefaultEvictInterval      = 2 * time.Second
 	DefaultSubscriberBuffer   = 32
 	DefaultMaxSnapshotMembers = 0 // 0 means unlimited
@@ -135,6 +137,11 @@ type Config struct {
 	// periods. PRESENCE_KEEPALIVE sets it (default 15s).
 	KeepAlive time.Duration
 
+	// WriteTimeout is the per-frame write/flush deadline used by ServeSSE so a
+	// stalled client cannot pin handler goroutines indefinitely. Set to a
+	// negative duration to disable deadlines. Default 15s.
+	WriteTimeout time.Duration
+
 	// SubscriberBuffer is the per-subscriber channel capacity before slow
 	// subscribers drop stale events. Default 32.
 	SubscriberBuffer int
@@ -148,6 +155,10 @@ type Config struct {
 	// to the application. PRESENCE_ROUTE_PREFIX sets it.
 	RoutePrefix string
 
+	// AuthorizeChannel, when set, is called by Hub.Stream for every requested
+	// ?channel= query parameter; unauthorized requests receive 403 Forbidden.
+	AuthorizeChannel func(r *web.Request, channelID string) bool
+
 	// Now optionally overrides the clock (defaults to time.Now), useful in tests.
 	Now func() time.Time
 }
@@ -160,6 +171,7 @@ func DefaultConfig() Config {
 		TypingTTL:          DefaultTypingTTL,
 		EvictInterval:      DefaultEvictInterval,
 		KeepAlive:          DefaultKeepAlive,
+		WriteTimeout:       DefaultWriteTimeout,
 		SubscriberBuffer:   DefaultSubscriberBuffer,
 		MaxSnapshotMembers: DefaultMaxSnapshotMembers,
 	}
@@ -198,6 +210,10 @@ func (c Config) validate() error {
 type Hub struct {
 	configure []func(*Config)
 
+	// fanoutMu serializes broadcasts so snapshots are delivered in mutation order
+	// while releasing h.mu before invoking user-supplied memberFilter callbacks.
+	// Lock ordering: always fanoutMu -> h.mu, and loopMu -> h.mu.
+	fanoutMu       sync.Mutex
 	mu             sync.RWMutex
 	cfg            Config
 	members        map[string]*memberRecord
@@ -258,6 +274,9 @@ func normalizeConfig(base Config, configure []func(*Config)) Config {
 	if cfg.KeepAlive == 0 {
 		cfg.KeepAlive = DefaultKeepAlive
 	}
+	if cfg.WriteTimeout == 0 {
+		cfg.WriteTimeout = DefaultWriteTimeout
+	}
 	if cfg.SubscriberBuffer == 0 {
 		cfg.SubscriberBuffer = DefaultSubscriberBuffer
 	}
@@ -287,6 +306,7 @@ func (h *Hub) Register(app *laravel.Registrar) error {
 	}
 
 	h.mu.Lock()
+	h.ensureMapsLocked()
 	closed := h.closed
 	h.cfg = cfg
 	h.mu.Unlock()
@@ -328,20 +348,20 @@ func (h *Hub) Config() Config {
 // Close stops the background eviction goroutine and closes all active
 // subscriber streams. It is safe to call multiple times.
 func (h *Hub) Close() error {
-	h.stopEvictLoop()
-
 	h.mu.Lock()
-	if h.closed {
-		h.mu.Unlock()
-		return nil
-	}
+	alreadyClosed := h.closed
 	h.closed = true
-	subs := make([]*subscriber, 0, len(h.subscribers))
-	for id, sub := range h.subscribers {
-		subs = append(subs, sub)
-		delete(h.subscribers, id)
+	var subs []*subscriber
+	if !alreadyClosed {
+		subs = make([]*subscriber, 0, len(h.subscribers))
+		for id, sub := range h.subscribers {
+			subs = append(subs, sub)
+			delete(h.subscribers, id)
+		}
 	}
 	h.mu.Unlock()
+
+	h.stopEvictLoop()
 
 	for _, sub := range subs {
 		sub.close()
@@ -349,9 +369,20 @@ func (h *Hub) Close() error {
 	return nil
 }
 
+func (h *Hub) isClosed() bool {
+	h.mu.RLock()
+	closed := h.closed
+	h.mu.RUnlock()
+	return closed
+}
+
 func (h *Hub) startEvictLoop(interval time.Duration) {
 	h.loopMu.Lock()
 	defer h.loopMu.Unlock()
+
+	if h.isClosed() {
+		return
+	}
 
 	if h.loopStop != nil {
 		if h.loopInt == interval {
@@ -363,6 +394,10 @@ func (h *Hub) startEvictLoop(interval time.Duration) {
 		h.loopDone = nil
 		close(stop)
 		<-done
+	}
+
+	if h.isClosed() {
+		return
 	}
 
 	stop := make(chan struct{})

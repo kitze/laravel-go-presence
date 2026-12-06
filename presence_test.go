@@ -673,3 +673,291 @@ func waitUntil(t *testing.T, timeout time.Duration, cond func() bool, desc strin
 	}
 	t.Fatalf("timed out waiting for %s", desc)
 }
+
+func TestGlobalSubscriberDoesNotReceivePrivateChannels(t *testing.T) {
+	t.Parallel()
+
+	hub := presence.New(func(cfg *presence.Config) {
+		cfg.EvictInterval = -1
+	})
+	defer hub.Close()
+
+	globalSub := hub.Subscribe()
+	defer globalSub.Close()
+	emptyAllowlistSub := hub.Subscribe(presence.WithChannels())
+	defer emptyAllowlistSub.Close()
+
+	hub.HeartbeatChannel("private-room-1", presence.Member{ID: "u1", Name: "Alice"})
+	hub.SetTyping("private-dm-1", "u1", "Alice", 5*time.Second)
+	hub.Heartbeat(presence.Member{ID: "u2", Name: "Bob"})
+
+	for name, sub := range map[string]*presence.Subscription{
+		"global":         globalSub,
+		"emptyAllowlist": emptyAllowlistSub,
+	} {
+		ev := readEvent(t, sub.Events())
+		if ev.Type != presence.EventPresence {
+			t.Fatalf("%s subscriber leaked private channel event: %+v", name, ev)
+		}
+		select {
+		case extra := <-sub.Events():
+			t.Fatalf("%s subscriber unexpectedly received extra event: %+v", name, extra)
+		default:
+		}
+	}
+}
+
+func TestStreamChannelAuthorizerAndQueryLimits(t *testing.T) {
+	t.Parallel()
+
+	hub := presence.New(func(cfg *presence.Config) {
+		cfg.EvictInterval = -1
+		cfg.RoutePrefix = "/presence"
+		cfg.AuthorizeChannel = func(_ *web.Request, channelID string) bool {
+			return channelID == "public-room"
+		}
+	})
+	defer hub.Close()
+
+	env := newTestEnv(nil)
+	app, err := laravel.New(laravel.Options{
+		Config:   config.FromEnv(env),
+		Env:      env,
+		Packages: []laravel.Package{hub},
+	})
+	if err != nil {
+		t.Fatalf("laravel.New: %v", err)
+	}
+	defer app.Close()
+
+	// Unauthorized private channel must be rejected with 403.
+	rec := httptest.NewRecorder()
+	app.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/presence/stream?channel=private-dm", nil))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("unauthorized channel status = %d, want 403; body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Excessively many channels must be rejected with 400.
+	var qs strings.Builder
+	for i := 0; i < 70; i++ {
+		if i > 0 {
+			qs.WriteByte('&')
+		}
+		fmt.Fprintf(&qs, "channel=c%d", i)
+	}
+	recTooMany := httptest.NewRecorder()
+	app.ServeHTTP(recTooMany, httptest.NewRequest(http.MethodGet, "/api/presence/stream?"+qs.String(), nil))
+	if recTooMany.Code != http.StatusBadRequest {
+		t.Fatalf("too many channels status = %d, want 400", recTooMany.Code)
+	}
+}
+
+func TestMemberFilterReentrantHubCallsNoDeadlock(t *testing.T) {
+	t.Parallel()
+
+	hub := presence.New(func(cfg *presence.Config) {
+		cfg.EvictInterval = -1
+	})
+	defer hub.Close()
+
+	filter := presence.WithMemberFilter(func(m presence.Member) bool {
+		return hub.IsOnline(m.ID)
+	})
+	sub := hub.Subscribe(filter)
+	defer sub.Close()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		hub.Heartbeat(presence.Member{ID: "u1", Name: "Alice"})
+		_ = hub.Snapshot(filter)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("deadlocked calling hub.IsOnline inside WithMemberFilter")
+	}
+	ev := readEvent(t, sub.Events())
+	if ev.Snapshot == nil || ev.Snapshot.Count != 1 {
+		t.Fatalf("unexpected snapshot: %+v", ev)
+	}
+}
+
+func TestDeepCloneMetaAndSubscriberSliceIsolation(t *testing.T) {
+	t.Parallel()
+
+	hub := presence.New(func(cfg *presence.Config) {
+		cfg.EvictInterval = -1
+	})
+	defer hub.Close()
+
+	subA := hub.Subscribe(presence.WithChannel("room-1"))
+	defer subA.Close()
+	subB := hub.Subscribe(presence.WithChannel("room-1"))
+	defer subB.Close()
+
+	roles := []string{"member"}
+	nested := map[string]any{"badge": "gold"}
+	hub.Heartbeat(presence.Member{
+		ID:   "u1",
+		Name: "Alice",
+		Meta: map[string]any{"roles": roles, "nested": nested},
+	})
+	// Mutating caller's nested slice and map must not affect hub state.
+	roles[0] = "mutated"
+	nested["badge"] = "corrupted"
+
+	evA := readEvent(t, subA.Events())
+	evB := readEvent(t, subB.Events())
+
+	// Mutating subscriber A's payload must not affect subscriber B or hub state.
+	evA.Snapshot.Members[0].Name = "Hacked"
+	evA.Snapshot.Members[0].Meta["roles"].([]string)[0] = "hacked"
+	evA.Snapshot.Presence[0].ID = "hacked"
+
+	if evB.Snapshot.Members[0].Name != "Alice" {
+		t.Fatalf("subscriber B observed subscriber A mutation: %+v", evB.Snapshot.Members[0])
+	}
+	if got := evB.Snapshot.Members[0].Meta["roles"].([]string)[0]; got != "member" {
+		t.Fatalf("subscriber B meta roles = %q, want member", got)
+	}
+	if got := evB.Snapshot.Members[0].Meta["nested"].(map[string]any)["badge"]; got != "gold" {
+		t.Fatalf("subscriber B meta nested = %v, want gold", got)
+	}
+	if evB.Snapshot.Presence[0].ID != "u1" {
+		t.Fatalf("subscriber B presence slice aliased with A: %+v", evB.Snapshot.Presence[0])
+	}
+
+	// Typing slice isolation across unfiltered subscribers.
+	hub.SetTyping("room-1", "u1", "Alice", 5*time.Second)
+	tA := readEvent(t, subA.Events())
+	tB := readEvent(t, subB.Events())
+	tA.Typing.Typing[0].UserName = "Hacked"
+	if tB.Typing.Typing[0].UserName != "Alice" {
+		t.Fatalf("typing slice aliased across subscribers: %+v", tB.Typing.Typing[0])
+	}
+}
+
+func TestSlowConsumerCoalescesByTopic(t *testing.T) {
+	t.Parallel()
+
+	hub := presence.New(func(cfg *presence.Config) {
+		cfg.EvictInterval = -1
+		cfg.SubscriberBuffer = 4
+	})
+	defer hub.Close()
+
+	sub := hub.Subscribe(presence.WithChannel("room-1"))
+	defer sub.Close()
+
+	// Room member joins then leaves -> final empty room-1 snapshot enters buffer.
+	hub.HeartbeatChannel("room-1", presence.Member{ID: "u1", Name: "Alice"})
+	hub.LeaveChannel("room-1", "u1")
+
+	// Burst of 20 unrelated global presence updates overflows the 4-slot buffer.
+	for i := 0; i < 20; i++ {
+		hub.Heartbeat(presence.Member{ID: fmt.Sprintf("g-%d", i), Name: fmt.Sprintf("User %d", i)})
+	}
+
+	var sawEmptyRoom1, sawLatestGlobal bool
+	for {
+		select {
+		case ev := <-sub.Events():
+			if ev.Type == presence.EventChannelPresence && ev.ChannelID == "room-1" && ev.ChannelSnapshot.Count == 0 {
+				sawEmptyRoom1 = true
+			}
+			if ev.Type == presence.EventPresence && ev.Snapshot.Count == 20 {
+				sawLatestGlobal = true
+			}
+		default:
+			goto done
+		}
+	}
+done:
+	if !sawEmptyRoom1 {
+		t.Fatal("final empty channel_presence for room-1 was dropped by global presence burst")
+	}
+	if !sawLatestGlobal {
+		t.Fatal("latest global presence snapshot missing after coalescing")
+	}
+}
+
+func TestZeroValueHubAndNegativeBufferSafe(t *testing.T) {
+	t.Parallel()
+
+	var zeroHub presence.Hub
+	env := newTestEnv(map[string]string{
+		"PRESENCE_EVICT_INTERVAL": "-1s",
+	})
+	app, err := laravel.New(laravel.Options{
+		Config:   config.FromEnv(env),
+		Env:      env,
+		Packages: []laravel.Package{&zeroHub},
+	})
+	if err != nil {
+		t.Fatalf("laravel.New with zero-value Hub: %v", err)
+	}
+	defer app.Close()
+	defer zeroHub.Close()
+
+	if st := zeroHub.Heartbeat(presence.Member{ID: "u1", Name: "Alice"}); st != presence.StatusOnline {
+		t.Fatalf("zeroHub Heartbeat status = %q, want online", st)
+	}
+	sub := zeroHub.Subscribe()
+	sub.Close()
+
+	negBufHub := presence.New(func(cfg *presence.Config) {
+		cfg.EvictInterval = -1
+		cfg.SubscriberBuffer = -5
+	})
+	defer negBufHub.Close()
+	sub2 := negBufHub.Subscribe()
+	sub2.Close()
+}
+
+type deadlineTrackingWriter struct {
+	*httptest.ResponseRecorder
+	deadlines []time.Time
+}
+
+func (d *deadlineTrackingWriter) SetWriteDeadline(t time.Time) error {
+	d.deadlines = append(d.deadlines, t)
+	return nil
+}
+
+func TestServeSSESetsAndClearsWriteDeadlines(t *testing.T) {
+	t.Parallel()
+
+	hub := presence.New(func(cfg *presence.Config) {
+		cfg.EvictInterval = -1
+		cfg.WriteTimeout = 2 * time.Second
+	})
+	defer hub.Close()
+	hub.Heartbeat(presence.Member{ID: "u1", Name: "Alice"})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	req := httptest.NewRequest(http.MethodGet, "/stream", nil).WithContext(ctx)
+	w := &deadlineTrackingWriter{ResponseRecorder: httptest.NewRecorder()}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		hub.ServeSSE(w, req)
+	}()
+	time.Sleep(30 * time.Millisecond)
+	cancel()
+	<-done
+
+	var nonZero, zero int
+	for _, dl := range w.deadlines {
+		if dl.IsZero() {
+			zero++
+		} else {
+			nonZero++
+		}
+	}
+	if nonZero < 2 || zero < 2 {
+		t.Fatalf("expected ServeSSE to set and clear write deadlines, got nonZero=%d zero=%d", nonZero, zero)
+	}
+}

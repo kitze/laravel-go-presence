@@ -2,21 +2,43 @@ package presence
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
-	"slices"
 	"strings"
 	"time"
 
 	"go.laravel.com/web"
 )
 
+const (
+	maxStreamQueryChannels = 64
+	maxStreamExcludeUsers  = 256
+)
+
+func setSSEWriteDeadline(rc *http.ResponseController, timeout time.Duration) error {
+	if timeout <= 0 {
+		return nil
+	}
+	if err := rc.SetWriteDeadline(time.Now().Add(timeout)); err != nil && !errors.Is(err, errors.ErrUnsupported) {
+		return err
+	}
+	return nil
+}
+
+func clearSSEWriteDeadline(rc *http.ResponseController, timeout time.Duration) {
+	if timeout <= 0 {
+		return
+	}
+	_ = rc.SetWriteDeadline(time.Time{})
+}
+
 // ServeSSE serves a standard net/http Server-Sent Events stream for presence
 // and typing updates. It sets SSE headers, flushes an initial snapshot (unless
 // disabled via [WithInitialSnapshot]), sends periodic keepalive comments, and
 // exits cleanly on client disconnect or [Hub.Close].
 func (h *Hub) ServeSSE(w http.ResponseWriter, r *http.Request, opts ...SubscribeOption) {
-	sub := h.Subscribe(opts...)
+	sub, initial := h.subscribeWithInitial(opts...)
 	defer sub.Close()
 
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -25,14 +47,19 @@ func (h *Hub) ServeSSE(w http.ResponseWriter, r *http.Request, opts ...Subscribe
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
 
+	writeTimeout := sub.sub.opts.writeTimeout
 	rc := http.NewResponseController(w)
-	_ = rc.Flush()
+	if err := setSSEWriteDeadline(rc, writeTimeout); err != nil {
+		return
+	}
+	if err := rc.Flush(); err != nil && !errors.Is(err, errors.ErrUnsupported) {
+		return
+	}
+	clearSSEWriteDeadline(rc, writeTimeout)
 
-	if sub.sub.opts.initialSnapshot {
-		for _, ev := range h.initialEvents(sub.sub) {
-			if err := writeSSEEvent(w, rc, ev, sub.sub.opts.rawMessageEvent); err != nil {
-				return
-			}
+	for _, ev := range initial {
+		if err := writeSSEEvent(w, rc, ev, sub.sub.opts.rawMessageEvent, writeTimeout); err != nil {
+			return
 		}
 	}
 
@@ -52,16 +79,20 @@ func (h *Hub) ServeSSE(w http.ResponseWriter, r *http.Request, opts ...Subscribe
 			if !ok {
 				return
 			}
-			if err := writeSSEEvent(w, rc, ev, sub.sub.opts.rawMessageEvent); err != nil {
+			if err := writeSSEEvent(w, rc, ev, sub.sub.opts.rawMessageEvent, writeTimeout); err != nil {
 				return
 			}
 		case <-ticker.C:
+			if err := setSSEWriteDeadline(rc, writeTimeout); err != nil {
+				return
+			}
 			if _, err := fmt.Fprint(w, ": keepalive\n\n"); err != nil {
 				return
 			}
-			if err := rc.Flush(); err != nil {
+			if err := rc.Flush(); err != nil && !errors.Is(err, errors.ErrUnsupported) {
 				return
 			}
+			clearSSEWriteDeadline(rc, writeTimeout)
 		}
 	}
 }
@@ -72,22 +103,46 @@ func (h *Hub) ServeSSE(w http.ResponseWriter, r *http.Request, opts ...Subscribe
 //   - channelOnly: "true" or "1" to suppress global presence snapshots
 //   - exclude: comma-separated user IDs to omit from snapshots and typing updates
 func (h *Hub) Stream(r *web.Request) *web.Response {
+	cfg := h.Config()
 	var opts []SubscribeOption
 	q := r.URL.Query()
+	seenChannels := make(map[string]struct{})
+	var requestedChannels []string
 	for _, ch := range q["channel"] {
-		if ch != "" {
-			opts = append(opts, WithChannel(ch))
+		if ch == "" {
+			continue
 		}
+		if _, dup := seenChannels[ch]; dup {
+			continue
+		}
+		if len(requestedChannels) >= maxStreamQueryChannels {
+			return web.JSON(map[string]string{
+				"error": "too many channel parameters",
+			}).WithStatus(http.StatusBadRequest)
+		}
+		seenChannels[ch] = struct{}{}
+		requestedChannels = append(requestedChannels, ch)
+	}
+	for _, ch := range requestedChannels {
+		if cfg.AuthorizeChannel != nil && !cfg.AuthorizeChannel(r, ch) {
+			return web.JSON(map[string]string{
+				"error": "forbidden channel",
+			}).WithStatus(http.StatusForbidden)
+		}
+		opts = append(opts, WithChannel(ch))
 	}
 	if v := strings.ToLower(q.Get("channelOnly")); v == "true" || v == "1" {
-		if first := q.Get("channel"); first != "" {
-			opts = append(opts, WithChannelOnly(first))
-		}
+		opts = append(opts, func(o *subscribeOptions) {
+			o.channelOnly = true
+		})
 	}
 	if raw := q.Get("exclude"); raw != "" {
 		var ids []string
 		for part := range strings.SplitSeq(raw, ",") {
 			if id := strings.TrimSpace(part); id != "" {
+				if len(ids) >= maxStreamExcludeUsers {
+					break
+				}
 				ids = append(ids, id)
 			}
 		}
@@ -103,7 +158,7 @@ func (h *Hub) Stream(r *web.Request) *web.Response {
 // exclusions or authorized channel filters).
 func (h *Hub) StreamWithOptions(r *web.Request, opts ...SubscribeOption) *web.Response {
 	cfg := h.Config()
-	o := defaultSubscribeOptions(cfg.KeepAlive)
+	o := defaultSubscribeOptions(cfg)
 	for _, fn := range opts {
 		if fn != nil {
 			fn(&o)
@@ -118,14 +173,12 @@ func (h *Hub) StreamWithOptions(r *web.Request, opts ...SubscribeOption) *web.Re
 		KeepAlive:       keepAlive,
 		WithoutEndEvent: true,
 		Stream: func(send func(web.Event) error) error {
-			sub := h.Subscribe(opts...)
+			sub, initial := h.subscribeWithInitial(opts...)
 			defer sub.Close()
 
-			if sub.sub.opts.initialSnapshot {
-				for _, ev := range h.initialEvents(sub.sub) {
-					if err := send(toWebEvent(ev)); err != nil {
-						return err
-					}
+			for _, ev := range initial {
+				if err := send(toWebEvent(ev)); err != nil {
+					return err
 				}
 			}
 
@@ -144,58 +197,6 @@ func (h *Hub) StreamWithOptions(r *web.Request, opts ...SubscribeOption) *web.Re
 			}
 		},
 	}.Response()
-}
-
-func (h *Hub) initialEvents(sub *subscriber) []Event {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	if h.closed {
-		return nil
-	}
-
-	now := h.nowLocked()
-	var events []Event
-
-	if !sub.opts.channelOnly {
-		snap := h.buildSnapshotLocked(now, sub)
-		events = append(events, Event{
-			Type:     EventPresence,
-			Snapshot: &snap,
-		})
-	}
-
-	if len(sub.opts.channels) > 0 {
-		channels := make([]string, 0, len(sub.opts.channels))
-		for ch := range sub.opts.channels {
-			channels = append(channels, ch)
-		}
-		slices.Sort(channels)
-		for _, ch := range channels {
-			if members := h.channelMembersLocked(ch, now, sub); len(members) > 0 {
-				events = append(events, Event{
-					Type:      EventChannelPresence,
-					ChannelID: ch,
-					ChannelSnapshot: &ChannelSnapshot{
-						ChannelID: ch,
-						Members:   members,
-						Count:     len(members),
-					},
-				})
-			}
-			if typing := sub.filterTyping(h.typingInLocked(ch, now)); len(typing) > 0 {
-				events = append(events, Event{
-					Type:      EventTyping,
-					ChannelID: ch,
-					Typing: &TypingUpdate{
-						ChannelID: ch,
-						Typing:    typing,
-					},
-				})
-			}
-		}
-	}
-
-	return events
 }
 
 func eventPayload(ev Event) any {
@@ -218,11 +219,15 @@ func toWebEvent(ev Event) web.Event {
 	}
 }
 
-func writeSSEEvent(w http.ResponseWriter, rc *http.ResponseController, ev Event, rawMessage bool) error {
+func writeSSEEvent(w http.ResponseWriter, rc *http.ResponseController, ev Event, rawMessage bool, writeTimeout time.Duration) error {
 	data, err := json.Marshal(eventPayload(ev))
 	if err != nil {
 		return err
 	}
+	if err := setSSEWriteDeadline(rc, writeTimeout); err != nil {
+		return err
+	}
+	defer clearSSEWriteDeadline(rc, writeTimeout)
 	if rawMessage && ev.Type == EventPresence {
 		if _, err := fmt.Fprintf(w, "data: %s\n\n", data); err != nil {
 			return err
@@ -232,5 +237,8 @@ func writeSSEEvent(w http.ResponseWriter, rc *http.ResponseController, ev Event,
 			return err
 		}
 	}
-	return rc.Flush()
+	if err := rc.Flush(); err != nil && !errors.Is(err, errors.ErrUnsupported) {
+		return err
+	}
+	return nil
 }

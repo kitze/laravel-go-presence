@@ -2,7 +2,6 @@ package presence
 
 import (
 	"cmp"
-	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -19,13 +18,23 @@ type subscribeOptions struct {
 	excludeUsers    map[string]struct{}
 	memberFilter    func(Member) bool
 	keepAlive       time.Duration
+	writeTimeout    time.Duration
 	initialSnapshot bool
 	rawMessageEvent bool
 }
 
-func defaultSubscribeOptions(hubKeepAlive time.Duration) subscribeOptions {
+func defaultSubscribeOptions(cfg Config) subscribeOptions {
+	ka := cfg.KeepAlive
+	if ka <= 0 {
+		ka = DefaultKeepAlive
+	}
+	wt := cfg.WriteTimeout
+	if wt == 0 {
+		wt = DefaultWriteTimeout
+	}
 	return subscribeOptions{
-		keepAlive:       hubKeepAlive,
+		keepAlive:       ka,
+		writeTimeout:    wt,
 		initialSnapshot: true,
 	}
 }
@@ -110,6 +119,16 @@ func WithKeepAlive(d time.Duration) SubscribeOption {
 	}
 }
 
+// WithWriteTimeout overrides the per-frame write/flush deadline for ServeSSE.
+// Pass a negative duration to disable deadlines for this stream.
+func WithWriteTimeout(d time.Duration) SubscribeOption {
+	return func(o *subscribeOptions) {
+		if d != 0 {
+			o.writeTimeout = d
+		}
+	}
+}
+
 // WithInitialSnapshot controls whether a newly connected SSE stream immediately
 // receives the current presence (and channel) snapshot. Defaults to true.
 func WithInitialSnapshot(enabled bool) SubscribeOption {
@@ -153,6 +172,11 @@ type subscriber struct {
 	closed bool
 }
 
+type eventKey struct {
+	typ       EventType
+	channelID string
+}
+
 func (s *subscriber) send(ev Event) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -161,14 +185,46 @@ func (s *subscriber) send(ev Event) {
 	}
 	select {
 	case s.ch <- ev:
+		return
 	default:
-		// Drop oldest buffered event to prevent slow consumers from stalling fanout.
+	}
+
+	// Buffer is full: drain and coalesce by (EventType, ChannelID), keeping only
+	// the newest snapshot per topic so unrelated bursts cannot permanently drop
+	// another channel's final state.
+	capacity := cap(s.ch)
+	if capacity <= 0 {
+		return
+	}
+	queued := make([]Event, 0, capacity+1)
+drain:
+	for {
 		select {
-		case <-s.ch:
+		case old := <-s.ch:
+			queued = append(queued, old)
 		default:
+			break drain
 		}
+	}
+	queued = append(queued, ev)
+
+	// Keep the latest occurrence of each (Type, ChannelID) preserving order of latest updates.
+	lastIdx := make(map[eventKey]int, len(queued))
+	for i, item := range queued {
+		lastIdx[eventKey{typ: item.Type, channelID: item.ChannelID}] = i
+	}
+	coalesced := make([]Event, 0, len(lastIdx))
+	for i, item := range queued {
+		if lastIdx[eventKey{typ: item.Type, channelID: item.ChannelID}] == i {
+			coalesced = append(coalesced, item)
+		}
+	}
+	if len(coalesced) > capacity {
+		coalesced = coalesced[len(coalesced)-capacity:]
+	}
+	for _, item := range coalesced {
 		select {
-		case s.ch <- ev:
+		case s.ch <- item:
 		default:
 		}
 	}
@@ -184,9 +240,6 @@ func (s *subscriber) close() {
 }
 
 func (s *subscriber) wantsChannel(channelID string) bool {
-	if len(s.opts.channels) == 0 {
-		return !s.opts.channelOnly
-	}
 	_, ok := s.opts.channels[channelID]
 	return ok
 }
@@ -203,7 +256,10 @@ func (s *subscriber) filterMember(m Member) bool {
 
 func (s *subscriber) filterTyping(entries []TypingEntry) []TypingEntry {
 	if len(s.opts.excludeUsers) == 0 {
-		return entries
+		if len(entries) == 0 {
+			return []TypingEntry{}
+		}
+		return slices.Clone(entries)
 	}
 	out := make([]TypingEntry, 0, len(entries))
 	for _, entry := range entries {
@@ -212,6 +268,32 @@ func (s *subscriber) filterTyping(entries []TypingEntry) []TypingEntry {
 		}
 	}
 	return out
+}
+
+func (h *Hub) ensureMapsLocked() {
+	if h.members == nil {
+		h.members = make(map[string]*memberRecord)
+	}
+	if h.channelMembers == nil {
+		h.channelMembers = make(map[string]map[string]*memberRecord)
+	}
+	if h.typing == nil {
+		h.typing = make(map[string]map[string]TypingEntry)
+	}
+	if h.subscribers == nil {
+		h.subscribers = make(map[uint64]*subscriber)
+	}
+}
+
+func (h *Hub) snapshotSubscribersLocked() []*subscriber {
+	if len(h.subscribers) == 0 {
+		return nil
+	}
+	subs := make([]*subscriber, 0, len(h.subscribers))
+	for _, sub := range h.subscribers {
+		subs = append(subs, sub)
+	}
+	return subs
 }
 
 // Heartbeat records or refreshes a member's presence and returns their
@@ -226,11 +308,15 @@ func (h *Hub) Heartbeat(member Member) Status {
 		return StatusOffline
 	}
 
+	h.fanoutMu.Lock()
+	defer h.fanoutMu.Unlock()
+
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
 		return StatusOffline
 	}
+	h.ensureMapsLocked()
 
 	now := h.nowLocked()
 	if member.LastSeenAt.IsZero() {
@@ -247,10 +333,17 @@ func (h *Hub) Heartbeat(member Member) Status {
 	if status == StatusOffline {
 		_, existed := h.members[member.ID]
 		delete(h.members, member.ID)
-		if existed {
-			h.broadcastPresenceLocked(now)
+		var baseMembers []Member
+		var subs []*subscriber
+		maxMembers := h.cfg.MaxSnapshotMembers
+		if existed && len(h.subscribers) > 0 {
+			baseMembers = h.visibleMembersLocked(now)
+			subs = h.snapshotSubscribersLocked()
 		}
 		h.mu.Unlock()
+		if len(subs) > 0 {
+			fanoutPresence(baseMembers, maxMembers, subs)
+		}
 		return StatusOffline
 	}
 	rec.member.Status = status
@@ -258,11 +351,29 @@ func (h *Hub) Heartbeat(member Member) Status {
 	prev, existed := h.members[member.ID]
 	changed := !existed || !sameVisibleMember(prev.member, rec.member)
 	h.members[member.ID] = rec
-	if changed {
-		h.broadcastPresenceLocked(now)
+	var baseMembers []Member
+	var subs []*subscriber
+	maxMembers := h.cfg.MaxSnapshotMembers
+	if changed && len(h.subscribers) > 0 {
+		baseMembers = h.visibleMembersLocked(now)
+		subs = h.snapshotSubscribersLocked()
 	}
 	h.mu.Unlock()
+
+	if len(subs) > 0 {
+		fanoutPresence(baseMembers, maxMembers, subs)
+	}
 	return status
+}
+
+type channelFanout struct {
+	channelID string
+	members   []Member
+}
+
+type typingFanout struct {
+	channelID string
+	entries   []TypingEntry
 }
 
 // Leave removes a member from global presence, all channel presence rosters,
@@ -272,36 +383,74 @@ func (h *Hub) Leave(userID string) {
 		return
 	}
 
+	h.fanoutMu.Lock()
+	defer h.fanoutMu.Unlock()
+
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	if h.closed {
+		h.mu.Unlock()
 		return
 	}
 
 	now := h.nowLocked()
-	if _, existed := h.members[userID]; existed {
-		delete(h.members, userID)
-		h.broadcastPresenceLocked(now)
+	hasSubs := len(h.subscribers) > 0
+	var subs []*subscriber
+	if hasSubs {
+		subs = h.snapshotSubscribersLocked()
 	}
 
+	var sendPresence bool
+	var baseMembers []Member
+	maxMembers := h.cfg.MaxSnapshotMembers
+	if _, existed := h.members[userID]; existed {
+		delete(h.members, userID)
+		if hasSubs {
+			sendPresence = true
+			baseMembers = h.visibleMembersLocked(now)
+		}
+	}
+
+	var chUpdates []channelFanout
 	for channelID, roster := range h.channelMembers {
 		if _, existed := roster[userID]; existed {
 			delete(roster, userID)
 			if len(roster) == 0 {
 				delete(h.channelMembers, channelID)
 			}
-			h.broadcastChannelPresenceLocked(channelID, now)
+			if hasSubs {
+				chUpdates = append(chUpdates, channelFanout{
+					channelID: channelID,
+					members:   h.channelMembersLocked(channelID, now, nil),
+				})
+			}
 		}
 	}
 
+	var typingUpdates []typingFanout
 	for channelID, entries := range h.typing {
 		if _, existed := entries[userID]; existed {
 			delete(entries, userID)
 			if len(entries) == 0 {
 				delete(h.typing, channelID)
 			}
-			h.broadcastTypingLocked(channelID, now)
+			if hasSubs {
+				typingUpdates = append(typingUpdates, typingFanout{
+					channelID: channelID,
+					entries:   h.typingInLocked(channelID, now),
+				})
+			}
 		}
+	}
+	h.mu.Unlock()
+
+	if sendPresence {
+		fanoutPresence(baseMembers, maxMembers, subs)
+	}
+	for _, u := range chUpdates {
+		fanoutChannelPresence(u.channelID, u.members, subs)
+	}
+	for _, u := range typingUpdates {
+		fanoutTyping(u.channelID, u.entries, subs)
 	}
 }
 
@@ -316,11 +465,15 @@ func (h *Hub) HeartbeatChannel(channelID string, member Member) Status {
 		return StatusOffline
 	}
 
+	h.fanoutMu.Lock()
+	defer h.fanoutMu.Unlock()
+
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	if h.closed {
+		h.mu.Unlock()
 		return StatusOffline
 	}
+	h.ensureMapsLocked()
 
 	now := h.nowLocked()
 	if member.LastSeenAt.IsZero() {
@@ -335,14 +488,25 @@ func (h *Hub) HeartbeatChannel(channelID string, member Member) Status {
 	}
 	status := computeStatus(rec, now, h.cfg)
 	if status == StatusOffline {
+		var sendCh bool
+		var chMembers []Member
+		var subs []*subscriber
 		if roster, ok := h.channelMembers[channelID]; ok {
 			if _, existed := roster[member.ID]; existed {
 				delete(roster, member.ID)
 				if len(roster) == 0 {
 					delete(h.channelMembers, channelID)
 				}
-				h.broadcastChannelPresenceLocked(channelID, now)
+				if len(h.subscribers) > 0 {
+					sendCh = true
+					chMembers = h.channelMembersLocked(channelID, now, nil)
+					subs = h.snapshotSubscribersLocked()
+				}
 			}
+		}
+		h.mu.Unlock()
+		if sendCh {
+			fanoutChannelPresence(channelID, chMembers, subs)
 		}
 		return StatusOffline
 	}
@@ -356,8 +520,18 @@ func (h *Hub) HeartbeatChannel(channelID string, member Member) Status {
 	prev, existed := roster[member.ID]
 	changed := !existed || !sameVisibleMember(prev.member, rec.member)
 	roster[member.ID] = rec
-	if changed {
-		h.broadcastChannelPresenceLocked(channelID, now)
+	var sendCh bool
+	var chMembers []Member
+	var subs []*subscriber
+	if changed && len(h.subscribers) > 0 {
+		sendCh = true
+		chMembers = h.channelMembersLocked(channelID, now, nil)
+		subs = h.snapshotSubscribersLocked()
+	}
+	h.mu.Unlock()
+
+	if sendCh {
+		fanoutChannelPresence(channelID, chMembers, subs)
 	}
 	return status
 }
@@ -367,23 +541,39 @@ func (h *Hub) LeaveChannel(channelID, userID string) {
 	if channelID == "" || userID == "" {
 		return
 	}
+
+	h.fanoutMu.Lock()
+	defer h.fanoutMu.Unlock()
+
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	if h.closed {
+		h.mu.Unlock()
 		return
 	}
 	roster, ok := h.channelMembers[channelID]
 	if !ok {
+		h.mu.Unlock()
 		return
 	}
 	if _, existed := roster[userID]; !existed {
+		h.mu.Unlock()
 		return
 	}
 	delete(roster, userID)
 	if len(roster) == 0 {
 		delete(h.channelMembers, channelID)
 	}
-	h.broadcastChannelPresenceLocked(channelID, h.nowLocked())
+	var chMembers []Member
+	var subs []*subscriber
+	if len(h.subscribers) > 0 {
+		chMembers = h.channelMembersLocked(channelID, h.nowLocked(), nil)
+		subs = h.snapshotSubscribersLocked()
+	}
+	h.mu.Unlock()
+
+	if len(subs) > 0 {
+		fanoutChannelPresence(channelID, chMembers, subs)
+	}
 }
 
 // ChannelMembers returns all non-offline members currently active in channelID,
@@ -492,15 +682,18 @@ func (h *Hub) VisibleCount() int {
 // WithMemberFilter) may be passed.
 func (h *Hub) Snapshot(opts ...SubscribeOption) Snapshot {
 	h.mu.RLock()
-	defer h.mu.RUnlock()
-	o := defaultSubscribeOptions(h.cfg.KeepAlive)
+	o := defaultSubscribeOptions(h.cfg)
+	baseMembers := h.visibleMembersLocked(h.nowLocked())
+	maxMembers := h.cfg.MaxSnapshotMembers
+	h.mu.RUnlock()
+
 	for _, fn := range opts {
 		if fn != nil {
 			fn(&o)
 		}
 	}
 	sub := &subscriber{opts: o}
-	return h.buildSnapshotLocked(h.nowLocked(), sub)
+	return buildSnapshotFromBase(baseMembers, maxMembers, sub)
 }
 
 // SetTyping marks userID as actively typing in channelID for ttl (or
@@ -511,15 +704,22 @@ func (h *Hub) SetTyping(channelID, userID, userName string, ttl time.Duration) {
 		return
 	}
 
+	h.fanoutMu.Lock()
+	defer h.fanoutMu.Unlock()
+
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	if h.closed {
+		h.mu.Unlock()
 		return
 	}
+	h.ensureMapsLocked()
 
 	now := h.nowLocked()
 	if ttl <= 0 {
 		ttl = h.cfg.TypingTTL
+	}
+	if ttl <= 0 {
+		ttl = DefaultTypingTTL
 	}
 	entries := h.typing[channelID]
 	if entries == nil {
@@ -533,7 +733,17 @@ func (h *Hub) SetTyping(channelID, userID, userName string, ttl time.Duration) {
 		TypingAt:  now,
 		ExpiresAt: now.Add(ttl),
 	}
-	h.broadcastTypingLocked(channelID, now)
+	var typingBase []TypingEntry
+	var subs []*subscriber
+	if len(h.subscribers) > 0 {
+		typingBase = h.typingInLocked(channelID, now)
+		subs = h.snapshotSubscribersLocked()
+	}
+	h.mu.Unlock()
+
+	if len(subs) > 0 {
+		fanoutTyping(channelID, typingBase, subs)
+	}
 }
 
 // ClearTyping removes userID's typing indicator in channelID and broadcasts an
@@ -543,24 +753,39 @@ func (h *Hub) ClearTyping(channelID, userID string) {
 		return
 	}
 
+	h.fanoutMu.Lock()
+	defer h.fanoutMu.Unlock()
+
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	if h.closed {
+		h.mu.Unlock()
 		return
 	}
 
 	entries, ok := h.typing[channelID]
 	if !ok {
+		h.mu.Unlock()
 		return
 	}
 	if _, existed := entries[userID]; !existed {
+		h.mu.Unlock()
 		return
 	}
 	delete(entries, userID)
 	if len(entries) == 0 {
 		delete(h.typing, channelID)
 	}
-	h.broadcastTypingLocked(channelID, h.nowLocked())
+	var typingBase []TypingEntry
+	var subs []*subscriber
+	if len(h.subscribers) > 0 {
+		typingBase = h.typingInLocked(channelID, h.nowLocked())
+		subs = h.snapshotSubscribersLocked()
+	}
+	h.mu.Unlock()
+
+	if len(subs) > 0 {
+		fanoutTyping(channelID, typingBase, subs)
+	}
 }
 
 // TypingIn returns all currently active (non-expired) typing entries in
@@ -577,25 +802,71 @@ func (h *Hub) TypingIn(channelID string) []TypingEntry {
 // Subscribe registers a real-time subscriber on the hub. Call the returned
 // [Subscription.Close] (or cancel function) when finished.
 func (h *Hub) Subscribe(opts ...SubscribeOption) *Subscription {
+	sub, _ := h.subscribeInternal(false, opts...)
+	return sub
+}
+
+// subscribeWithInitial atomically registers the subscriber and captures its
+// bootstrap state under a single hub lock so queued live events are guaranteed
+// to be strictly newer than the initial snapshot, then applies user filters
+// outside h.mu.
+func (h *Hub) subscribeWithInitial(opts ...SubscribeOption) (*Subscription, []Event) {
+	return h.subscribeInternal(true, opts...)
+}
+
+func (h *Hub) subscribeInternal(captureInitial bool, opts ...SubscribeOption) (*Subscription, []Event) {
 	h.mu.Lock()
-	o := defaultSubscribeOptions(h.cfg.KeepAlive)
+	h.ensureMapsLocked()
+	o := defaultSubscribeOptions(h.cfg)
 	for _, fn := range opts {
 		if fn != nil {
 			fn(&o)
 		}
 	}
+	bufSize := h.cfg.SubscriberBuffer
+	if bufSize <= 0 {
+		bufSize = DefaultSubscriberBuffer
+	}
 	sub := &subscriber{
 		opts: o,
-		ch:   make(chan Event, h.cfg.SubscriberBuffer),
+		ch:   make(chan Event, bufSize),
 	}
 	if h.closed {
 		sub.close()
 		h.mu.Unlock()
-		return &Subscription{sub: sub, cancel: func() {}}
+		return &Subscription{sub: sub, cancel: func() {}}, nil
 	}
 	h.nextSubID++
 	sub.id = h.nextSubID
 	h.subscribers[sub.id] = sub
+
+	var (
+		basePresence []Member
+		maxMembers   = h.cfg.MaxSnapshotMembers
+		chBases      []channelFanout
+		typingBases  []typingFanout
+	)
+	if captureInitial && o.initialSnapshot {
+		now := h.nowLocked()
+		if !o.channelOnly {
+			basePresence = h.visibleMembersLocked(now)
+		}
+		if len(o.channels) > 0 {
+			channels := make([]string, 0, len(o.channels))
+			for ch := range o.channels {
+				channels = append(channels, ch)
+			}
+			slices.Sort(channels)
+			for _, ch := range channels {
+				if members := h.channelMembersLocked(ch, now, nil); len(members) > 0 {
+					chBases = append(chBases, channelFanout{channelID: ch, members: members})
+				}
+				if typing := h.typingInLocked(ch, now); len(typing) > 0 {
+					typingBases = append(typingBases, typingFanout{channelID: ch, entries: typing})
+				}
+			}
+		}
+	}
 	h.mu.Unlock()
 
 	var once sync.Once
@@ -607,22 +878,68 @@ func (h *Hub) Subscribe(opts ...SubscribeOption) *Subscription {
 			sub.close()
 		})
 	}
-	return &Subscription{sub: sub, cancel: cancel}
+
+	var initial []Event
+	if captureInitial && o.initialSnapshot {
+		if !o.channelOnly {
+			snap := buildSnapshotFromBase(basePresence, maxMembers, sub)
+			initial = append(initial, Event{
+				Type:     EventPresence,
+				Snapshot: &snap,
+			})
+		}
+		for _, ch := range chBases {
+			members := filterMemberSlice(ch.members, sub)
+			if len(members) > 0 {
+				initial = append(initial, Event{
+					Type:      EventChannelPresence,
+					ChannelID: ch.channelID,
+					ChannelSnapshot: &ChannelSnapshot{
+						ChannelID: ch.channelID,
+						Members:   members,
+						Count:     len(members),
+					},
+				})
+			}
+		}
+		for _, tp := range typingBases {
+			if typing := sub.filterTyping(tp.entries); len(typing) > 0 {
+				initial = append(initial, Event{
+					Type:      EventTyping,
+					ChannelID: tp.channelID,
+					Typing: &TypingUpdate{
+						ChannelID: tp.channelID,
+						Typing:    typing,
+					},
+				})
+			}
+		}
+	}
+
+	return &Subscription{sub: sub, cancel: cancel}, initial
 }
 
 // EvictNow sweeps expired global members, channel members, and typing
 // indicators, transitioning online members to away when OnlineWindow elapses
 // and removing offline/expired entries, broadcasting changes to subscribers.
 func (h *Hub) EvictNow() (evictedMembers, evictedTyping int) {
+	h.fanoutMu.Lock()
+	defer h.fanoutMu.Unlock()
+
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	if h.closed {
+		h.mu.Unlock()
 		return 0, 0
 	}
 
 	now := h.nowLocked()
-	presenceChanged := false
+	hasSubs := len(h.subscribers) > 0
+	var subs []*subscriber
+	if hasSubs {
+		subs = h.snapshotSubscribersLocked()
+	}
 
+	presenceChanged := false
 	for id, rec := range h.members {
 		status := computeStatus(rec, now, h.cfg)
 		if status == StatusOffline {
@@ -634,10 +951,13 @@ func (h *Hub) EvictNow() (evictedMembers, evictedTyping int) {
 			presenceChanged = true
 		}
 	}
-	if presenceChanged {
-		h.broadcastPresenceLocked(now)
+	var baseMembers []Member
+	maxMembers := h.cfg.MaxSnapshotMembers
+	if presenceChanged && hasSubs {
+		baseMembers = h.visibleMembersLocked(now)
 	}
 
+	var chUpdates []channelFanout
 	for channelID, roster := range h.channelMembers {
 		chChanged := false
 		for id, rec := range roster {
@@ -654,11 +974,15 @@ func (h *Hub) EvictNow() (evictedMembers, evictedTyping int) {
 		if len(roster) == 0 {
 			delete(h.channelMembers, channelID)
 		}
-		if chChanged {
-			h.broadcastChannelPresenceLocked(channelID, now)
+		if chChanged && hasSubs {
+			chUpdates = append(chUpdates, channelFanout{
+				channelID: channelID,
+				members:   h.channelMembersLocked(channelID, now, nil),
+			})
 		}
 	}
 
+	var typingUpdates []typingFanout
 	for channelID, entries := range h.typing {
 		typingChanged := false
 		for userID, entry := range entries {
@@ -671,17 +995,30 @@ func (h *Hub) EvictNow() (evictedMembers, evictedTyping int) {
 		if len(entries) == 0 {
 			delete(h.typing, channelID)
 		}
-		if typingChanged {
-			h.broadcastTypingLocked(channelID, now)
+		if typingChanged && hasSubs {
+			typingUpdates = append(typingUpdates, typingFanout{
+				channelID: channelID,
+				entries:   h.typingInLocked(channelID, now),
+			})
 		}
+	}
+	h.mu.Unlock()
+
+	if presenceChanged && hasSubs {
+		fanoutPresence(baseMembers, maxMembers, subs)
+	}
+	for _, u := range chUpdates {
+		fanoutChannelPresence(u.channelID, u.members, subs)
+	}
+	for _, u := range typingUpdates {
+		fanoutTyping(u.channelID, u.entries, subs)
 	}
 
 	return evictedMembers, evictedTyping
 }
 
-func (h *Hub) buildSnapshotLocked(now time.Time, sub *subscriber) Snapshot {
+func (h *Hub) visibleMembersLocked(now time.Time) []Member {
 	members := make([]Member, 0, len(h.members))
-	presence := make([]PresenceEntry, 0, len(h.members))
 	for _, rec := range h.members {
 		status := computeStatus(rec, now, h.cfg)
 		if status == StatusOffline {
@@ -689,28 +1026,48 @@ func (h *Hub) buildSnapshotLocked(now time.Time, sub *subscriber) Snapshot {
 		}
 		m := cloneMember(rec.member)
 		m.Status = status
+		members = append(members, m)
+	}
+	sortMembers(members)
+	return members
+}
+
+func buildSnapshotFromBase(base []Member, maxSnapshotMembers int, sub *subscriber) Snapshot {
+	members := make([]Member, 0, len(base))
+	presence := make([]PresenceEntry, 0, len(base))
+	for _, m := range base {
 		if sub != nil && !sub.filterMember(m) {
 			continue
 		}
-		members = append(members, m)
+		members = append(members, cloneMember(m))
 		presence = append(presence, PresenceEntry{
 			ID:       m.ID,
 			IsMobile: m.IsMobile,
-			Status:   status,
+			Status:   m.Status,
 		})
 	}
-	sortMembers(members)
 	slices.SortFunc(presence, func(a, b PresenceEntry) int {
 		return cmp.Compare(a.ID, b.ID)
 	})
-	if h.cfg.MaxSnapshotMembers > 0 && len(members) > h.cfg.MaxSnapshotMembers {
-		members = members[:h.cfg.MaxSnapshotMembers]
+	if maxSnapshotMembers > 0 && len(members) > maxSnapshotMembers {
+		members = members[:maxSnapshotMembers]
 	}
 	return Snapshot{
 		Members:  members,
 		Presence: presence,
 		Count:    len(presence),
 	}
+}
+
+func filterMemberSlice(base []Member, sub *subscriber) []Member {
+	out := make([]Member, 0, len(base))
+	for _, m := range base {
+		if sub != nil && !sub.filterMember(m) {
+			continue
+		}
+		out = append(out, cloneMember(m))
+	}
+	return out
 }
 
 func (h *Hub) channelMembersLocked(channelID string, now time.Time, sub *subscriber) []Member {
@@ -755,24 +1112,45 @@ func (h *Hub) typingInLocked(channelID string, now time.Time) []TypingEntry {
 	return out
 }
 
-func (h *Hub) broadcastPresenceLocked(now time.Time) {
-	if len(h.subscribers) == 0 {
+func fanoutPresence(base []Member, maxSnapshotMembers int, subs []*subscriber) {
+	if len(subs) == 0 {
 		return
 	}
-	var unfiltered *Snapshot
-	for _, sub := range h.subscribers {
+	var unfilteredPresence []PresenceEntry
+	for _, sub := range subs {
 		if sub.opts.channelOnly {
 			continue
 		}
 		var snap Snapshot
 		if len(sub.opts.excludeUsers) == 0 && sub.opts.memberFilter == nil {
-			if unfiltered == nil {
-				s := h.buildSnapshotLocked(now, nil)
-				unfiltered = &s
+			if unfilteredPresence == nil {
+				unfilteredPresence = make([]PresenceEntry, len(base))
+				for i, m := range base {
+					unfilteredPresence[i] = PresenceEntry{
+						ID:       m.ID,
+						IsMobile: m.IsMobile,
+						Status:   m.Status,
+					}
+				}
+				slices.SortFunc(unfilteredPresence, func(a, b PresenceEntry) int {
+					return cmp.Compare(a.ID, b.ID)
+				})
 			}
-			snap = *unfiltered
+			nMembers := len(base)
+			if maxSnapshotMembers > 0 && nMembers > maxSnapshotMembers {
+				nMembers = maxSnapshotMembers
+			}
+			members := make([]Member, nMembers)
+			for i := 0; i < nMembers; i++ {
+				members[i] = cloneMember(base[i])
+			}
+			snap = Snapshot{
+				Members:  members,
+				Presence: slices.Clone(unfilteredPresence),
+				Count:    len(unfilteredPresence),
+			}
 		} else {
-			snap = h.buildSnapshotLocked(now, sub)
+			snap = buildSnapshotFromBase(base, maxSnapshotMembers, sub)
 		}
 		snapCopy := snap
 		sub.send(Event{
@@ -782,15 +1160,15 @@ func (h *Hub) broadcastPresenceLocked(now time.Time) {
 	}
 }
 
-func (h *Hub) broadcastChannelPresenceLocked(channelID string, now time.Time) {
-	if len(h.subscribers) == 0 {
+func fanoutChannelPresence(channelID string, base []Member, subs []*subscriber) {
+	if len(subs) == 0 {
 		return
 	}
-	for _, sub := range h.subscribers {
+	for _, sub := range subs {
 		if !sub.wantsChannel(channelID) {
 			continue
 		}
-		members := h.channelMembersLocked(channelID, now, sub)
+		members := filterMemberSlice(base, sub)
 		sub.send(Event{
 			Type:      EventChannelPresence,
 			ChannelID: channelID,
@@ -803,12 +1181,11 @@ func (h *Hub) broadcastChannelPresenceLocked(channelID string, now time.Time) {
 	}
 }
 
-func (h *Hub) broadcastTypingLocked(channelID string, now time.Time) {
-	if len(h.subscribers) == 0 {
+func fanoutTyping(channelID string, base []TypingEntry, subs []*subscriber) {
+	if len(subs) == 0 {
 		return
 	}
-	base := h.typingInLocked(channelID, now)
-	for _, sub := range h.subscribers {
+	for _, sub := range subs {
 		if !sub.wantsChannel(channelID) {
 			continue
 		}
@@ -840,9 +1217,126 @@ func computeStatus(rec *memberRecord, at time.Time, cfg Config) Status {
 
 func cloneMember(m Member) Member {
 	if m.Meta != nil {
-		m.Meta = maps.Clone(m.Meta)
+		m.Meta = cloneMetaMap(m.Meta, nil)
 	}
 	return m
+}
+
+func cloneMetaMap(src map[string]any, seen map[uintptr]any) map[string]any {
+	if src == nil {
+		return nil
+	}
+	rv := reflect.ValueOf(src)
+	ptr := rv.Pointer()
+	if seen == nil {
+		seen = make(map[uintptr]any)
+	} else if existing, ok := seen[ptr]; ok {
+		if cm, ok := existing.(map[string]any); ok {
+			return cm
+		}
+	}
+	dst := make(map[string]any, len(src))
+	seen[ptr] = dst
+	for k, v := range src {
+		dst[k] = cloneMetaValue(v, seen)
+	}
+	return dst
+}
+
+func cloneMetaValue(v any, seen map[uintptr]any) any {
+	if v == nil {
+		return nil
+	}
+	switch x := v.(type) {
+	case string, bool, int, int8, int16, int32, int64,
+		uint, uint8, uint16, uint32, uint64, uintptr,
+		float32, float64, time.Time:
+		return x
+	case map[string]any:
+		return cloneMetaMap(x, seen)
+	case []string:
+		return slices.Clone(x)
+	case []any:
+		if x == nil {
+			return nil
+		}
+		rv := reflect.ValueOf(x)
+		ptr := rv.Pointer()
+		if ptr != 0 && len(x) > 0 {
+			if existing, ok := seen[ptr]; ok {
+				return existing
+			}
+		}
+		out := make([]any, len(x))
+		if ptr != 0 && len(x) > 0 {
+			seen[ptr] = out
+		}
+		for i, elem := range x {
+			out[i] = cloneMetaValue(elem, seen)
+		}
+		return out
+	}
+
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Slice:
+		if rv.IsNil() {
+			return v
+		}
+		ptr := rv.Pointer()
+		if ptr != 0 && rv.Len() > 0 {
+			if existing, ok := seen[ptr]; ok {
+				return existing
+			}
+		}
+		cp := reflect.MakeSlice(rv.Type(), rv.Len(), rv.Len())
+		if ptr != 0 && rv.Len() > 0 {
+			seen[ptr] = cp.Interface()
+		}
+		for i := 0; i < rv.Len(); i++ {
+			elem := rv.Index(i)
+			cloned := cloneMetaValue(elem.Interface(), seen)
+			if cloned != nil {
+				cv := reflect.ValueOf(cloned)
+				if cv.Type().AssignableTo(rv.Type().Elem()) {
+					cp.Index(i).Set(cv)
+					continue
+				}
+			}
+			cp.Index(i).Set(elem)
+		}
+		return cp.Interface()
+	case reflect.Map:
+		if rv.IsNil() {
+			return v
+		}
+		ptr := rv.Pointer()
+		if ptr != 0 {
+			if existing, ok := seen[ptr]; ok {
+				return existing
+			}
+		}
+		cp := reflect.MakeMapWithSize(rv.Type(), rv.Len())
+		if ptr != 0 {
+			seen[ptr] = cp.Interface()
+		}
+		iter := rv.MapRange()
+		for iter.Next() {
+			val := iter.Value()
+			cloned := cloneMetaValue(val.Interface(), seen)
+			if cloned != nil {
+				cv := reflect.ValueOf(cloned)
+				if cv.Type().AssignableTo(rv.Type().Elem()) {
+					cp.SetMapIndex(iter.Key(), cv)
+					continue
+				}
+			}
+			cp.SetMapIndex(iter.Key(), val)
+		}
+		return cp.Interface()
+	default:
+		return v
+	}
 }
 
 func sortMembers(members []Member) {
