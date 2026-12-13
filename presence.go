@@ -159,6 +159,10 @@ type Config struct {
 	// ?channel= query parameter; unauthorized requests receive 403 Forbidden.
 	AuthorizeChannel func(r *web.Request, channelID string) bool
 
+	// OnSSEError, when set, is called when ServeSSE fails to serialize or write
+	// an SSE event frame.
+	OnSSEError func(err error)
+
 	// Now optionally overrides the clock (defaults to time.Now), useful in tests.
 	Now func() time.Time
 }
@@ -210,10 +214,10 @@ func (c Config) validate() error {
 type Hub struct {
 	configure []func(*Config)
 
-	// fanoutMu serializes broadcasts so snapshots are delivered in mutation order
-	// while releasing h.mu before invoking user-supplied memberFilter callbacks.
-	// Lock ordering: always fanoutMu -> h.mu, and loopMu -> h.mu.
-	fanoutMu       sync.Mutex
+	// Lock ordering:
+	//   - loopMu -> mu -> dispatchMu
+	//   - dispatchMu is only held briefly to enqueue/dequeue fanout jobs and
+	//     is NEVER held while invoking subscriber callbacks or acquiring mu.
 	mu             sync.RWMutex
 	cfg            Config
 	members        map[string]*memberRecord
@@ -222,6 +226,15 @@ type Hub struct {
 	subscribers    map[uint64]*subscriber
 	nextSubID      uint64
 	closed         bool
+	lastLazyEvict  time.Time
+
+	dispatchMu  sync.Mutex
+	fanoutQueue []fanoutJob
+	draining    bool
+	drainDone   chan struct{}
+
+	// closeOnce ensures concurrent Close calls share a single completion barrier.
+	closeOnce sync.Once
 
 	// evict goroutine lifecycle (protected by loopMu)
 	loopMu   sync.Mutex
@@ -236,11 +249,28 @@ type memberRecord struct {
 	forcedAway bool
 }
 
+// NewChecked creates a new [Hub] with [DefaultConfig] modified by configure
+// functions, validates the resulting configuration, and starts the background
+// TTL eviction goroutine (unless EvictInterval < 0).
+func NewChecked(configure ...func(*Config)) (*Hub, error) {
+	cfg := normalizeConfig(DefaultConfig(), configure)
+	if err := cfg.validate(); err != nil {
+		return nil, err
+	}
+	return newHub(cfg, configure), nil
+}
+
 // New creates a new [Hub] with [DefaultConfig] modified by configure functions
 // and starts its background TTL eviction goroutine (unless EvictInterval < 0).
+// Invalid negative configuration values are sanitized to safe defaults for
+// standalone use; use [NewChecked] to fail fast on invalid configuration.
 // Call [Hub.Close] when shutting down to stop the background goroutine cleanly.
 func New(configure ...func(*Config)) *Hub {
-	cfg := normalizeConfig(DefaultConfig(), configure)
+	cfg := sanitizeConfig(normalizeConfig(DefaultConfig(), configure))
+	return newHub(cfg, configure)
+}
+
+func newHub(cfg Config, configure []func(*Config)) *Hub {
 	h := &Hub{
 		configure:      append([]func(*Config){}, configure...),
 		cfg:            cfg,
@@ -253,6 +283,28 @@ func New(configure ...func(*Config)) *Hub {
 		h.startEvictLoop(cfg.EvictInterval)
 	}
 	return h
+}
+
+func sanitizeConfig(cfg Config) Config {
+	if cfg.OnlineWindow <= 0 {
+		cfg.OnlineWindow = DefaultOnlineWindow
+	}
+	if cfg.AwayWindow < 0 {
+		cfg.AwayWindow = 0
+	}
+	if cfg.TypingTTL <= 0 {
+		cfg.TypingTTL = DefaultTypingTTL
+	}
+	if cfg.KeepAlive <= 0 {
+		cfg.KeepAlive = DefaultKeepAlive
+	}
+	if cfg.SubscriberBuffer <= 0 {
+		cfg.SubscriberBuffer = DefaultSubscriberBuffer
+	}
+	if cfg.MaxSnapshotMembers < 0 {
+		cfg.MaxSnapshotMembers = 0
+	}
+	return cfg
 }
 
 func normalizeConfig(base Config, configure []func(*Config)) Config {
@@ -346,26 +398,31 @@ func (h *Hub) Config() Config {
 }
 
 // Close stops the background eviction goroutine and closes all active
-// subscriber streams. It is safe to call multiple times.
+// subscriber streams. Concurrent callers wait until shutdown completes.
 func (h *Hub) Close() error {
-	h.mu.Lock()
-	alreadyClosed := h.closed
-	h.closed = true
-	var subs []*subscriber
-	if !alreadyClosed {
-		subs = make([]*subscriber, 0, len(h.subscribers))
+	h.closeOnce.Do(func() {
+		h.mu.Lock()
+		h.closed = true
+		subs := make([]*subscriber, 0, len(h.subscribers))
 		for id, sub := range h.subscribers {
 			subs = append(subs, sub)
 			delete(h.subscribers, id)
 		}
-	}
-	h.mu.Unlock()
+		h.mu.Unlock()
 
-	h.stopEvictLoop()
+		h.stopEvictLoop()
 
-	for _, sub := range subs {
-		sub.close()
-	}
+		for _, sub := range subs {
+			sub.close()
+		}
+
+		h.dispatchMu.Lock()
+		drainDone := h.drainDone
+		h.dispatchMu.Unlock()
+		if drainDone != nil {
+			<-drainDone
+		}
+	})
 	return nil
 }
 
@@ -423,12 +480,13 @@ func (h *Hub) startEvictLoop(interval time.Duration) {
 
 func (h *Hub) stopEvictLoop() {
 	h.loopMu.Lock()
+	defer h.loopMu.Unlock()
+
 	stop := h.loopStop
 	done := h.loopDone
 	h.loopStop = nil
 	h.loopDone = nil
 	h.loopInt = 0
-	h.loopMu.Unlock()
 
 	if stop != nil {
 		close(stop)

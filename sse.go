@@ -57,8 +57,12 @@ func (h *Hub) ServeSSE(w http.ResponseWriter, r *http.Request, opts ...Subscribe
 	}
 	clearSSEWriteDeadline(rc, writeTimeout)
 
+	onSSEError := h.Config().OnSSEError
 	for _, ev := range initial {
 		if err := writeSSEEvent(w, rc, ev, sub.sub.opts.rawMessageEvent, writeTimeout); err != nil {
+			if onSSEError != nil {
+				onSSEError(err)
+			}
 			return
 		}
 	}
@@ -80,6 +84,9 @@ func (h *Hub) ServeSSE(w http.ResponseWriter, r *http.Request, opts ...Subscribe
 				return
 			}
 			if err := writeSSEEvent(w, rc, ev, sub.sub.opts.rawMessageEvent, writeTimeout); err != nil {
+				if onSSEError != nil {
+					onSSEError(err)
+				}
 				return
 			}
 		case <-ticker.C:

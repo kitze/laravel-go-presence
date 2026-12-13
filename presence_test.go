@@ -242,10 +242,26 @@ func TestBackgroundTTLEvictionAndTypingIndicators(t *testing.T) {
 		}
 	}
 
-	// Wait for automatic background eviction of both presence and typing.
-	waitUntil(t, 600*time.Millisecond, func() bool {
-		return hub.Count() == 0 && len(hub.TypingIn("dm-42")) == 0
-	}, "background eviction of member and typing indicator")
+	// Wait for automatic background eviction to emit BOTH an empty presence
+	// snapshot and an empty typing update for dm-42.
+	var sawEvictedPresence, sawEvictedTyping bool
+	evictDeadline := time.After(600 * time.Millisecond)
+	for !sawEvictedPresence || !sawEvictedTyping {
+		select {
+		case ev := <-sub.Events():
+			if ev.Type == presence.EventPresence && ev.Snapshot != nil && ev.Snapshot.Count == 0 {
+				sawEvictedPresence = true
+			}
+			if ev.Type == presence.EventTyping && ev.ChannelID == "dm-42" && ev.Typing != nil && len(ev.Typing.Typing) == 0 {
+				sawEvictedTyping = true
+			}
+		case <-evictDeadline:
+			t.Fatalf("timed out waiting for background eviction events (presence=%v typing=%v)", sawEvictedPresence, sawEvictedTyping)
+		}
+	}
+	if evM, evT := hub.EvictNow(); evM != 0 || evT != 0 {
+		t.Fatalf("expected background eviction to have already pruned records, EvictNow()=(%d, %d)", evM, evT)
+	}
 
 	// ClearTyping works immediately.
 	hub.SetTyping("dm-42", "u1", "Alice", 5*time.Second)
@@ -861,7 +877,8 @@ func TestSlowConsumerCoalescesByTopic(t *testing.T) {
 	}
 
 	var sawEmptyRoom1, sawLatestGlobal bool
-	for {
+	deadline := time.After(500 * time.Millisecond)
+	for !sawEmptyRoom1 || !sawLatestGlobal {
 		select {
 		case ev := <-sub.Events():
 			if ev.Type == presence.EventChannelPresence && ev.ChannelID == "room-1" && ev.ChannelSnapshot.Count == 0 {
@@ -870,16 +887,9 @@ func TestSlowConsumerCoalescesByTopic(t *testing.T) {
 			if ev.Type == presence.EventPresence && ev.Snapshot.Count == 20 {
 				sawLatestGlobal = true
 			}
-		default:
-			goto done
+		case <-deadline:
+			t.Fatalf("timed out waiting for coalesced final states (sawEmptyRoom1=%v sawLatestGlobal=%v)", sawEmptyRoom1, sawLatestGlobal)
 		}
-	}
-done:
-	if !sawEmptyRoom1 {
-		t.Fatal("final empty channel_presence for room-1 was dropped by global presence burst")
-	}
-	if !sawLatestGlobal {
-		t.Fatal("latest global presence snapshot missing after coalescing")
 	}
 }
 

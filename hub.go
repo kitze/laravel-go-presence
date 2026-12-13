@@ -2,6 +2,8 @@ package presence
 
 import (
 	"cmp"
+	"encoding/json"
+	"fmt"
 	"reflect"
 	"slices"
 	"strings"
@@ -164,12 +166,17 @@ func (s *Subscription) Close() {
 }
 
 type subscriber struct {
-	id   uint64
-	opts subscribeOptions
-	ch   chan Event
+	id      uint64
+	opts    subscribeOptions
+	ch      chan Event
+	softCap int
 
-	mu     sync.Mutex
-	closed bool
+	mu       sync.Mutex
+	pending  []Event
+	notify   chan struct{}
+	stop     chan struct{}
+	pumpDone chan struct{}
+	closed   bool
 }
 
 type eventKey struct {
@@ -177,38 +184,48 @@ type eventKey struct {
 	channelID string
 }
 
+func newSubscriber(id uint64, opts subscribeOptions, bufSize int, closed bool) *subscriber {
+	minTopics := 2 * len(opts.channels)
+	if !opts.channelOnly {
+		minTopics++
+	}
+	softCap := max(bufSize, minTopics, 1)
+	s := &subscriber{
+		id:      id,
+		opts:    opts,
+		ch:      make(chan Event),
+		softCap: softCap,
+		closed:  closed,
+	}
+	if closed {
+		close(s.ch)
+		return s
+	}
+	s.notify = make(chan struct{}, 1)
+	s.stop = make(chan struct{})
+	s.pumpDone = make(chan struct{})
+	go s.pump()
+	return s
+}
+
 func (s *subscriber) send(ev Event) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed {
+		s.mu.Unlock()
 		return
+	}
+	s.pending = append(s.pending, ev)
+	if len(s.pending) > s.softCap {
+		s.pending = coalesceEvents(s.pending)
 	}
 	select {
-	case s.ch <- ev:
-		return
+	case s.notify <- struct{}{}:
 	default:
 	}
+	s.mu.Unlock()
+}
 
-	// Buffer is full: drain and coalesce by (EventType, ChannelID), keeping only
-	// the newest snapshot per topic so unrelated bursts cannot permanently drop
-	// another channel's final state.
-	capacity := cap(s.ch)
-	if capacity <= 0 {
-		return
-	}
-	queued := make([]Event, 0, capacity+1)
-drain:
-	for {
-		select {
-		case old := <-s.ch:
-			queued = append(queued, old)
-		default:
-			break drain
-		}
-	}
-	queued = append(queued, ev)
-
-	// Keep the latest occurrence of each (Type, ChannelID) preserving order of latest updates.
+func coalesceEvents(queued []Event) []Event {
 	lastIdx := make(map[eventKey]int, len(queued))
 	for i, item := range queued {
 		lastIdx[eventKey{typ: item.Type, channelID: item.ChannelID}] = i
@@ -219,13 +236,37 @@ drain:
 			coalesced = append(coalesced, item)
 		}
 	}
-	if len(coalesced) > capacity {
-		coalesced = coalesced[len(coalesced)-capacity:]
-	}
-	for _, item := range coalesced {
+	return coalesced
+}
+
+func (s *subscriber) pump() {
+	defer close(s.pumpDone)
+	defer close(s.ch)
+	for {
+		s.mu.Lock()
+		for len(s.pending) == 0 && !s.closed {
+			s.mu.Unlock()
+			select {
+			case <-s.notify:
+			case <-s.stop:
+				return
+			}
+			s.mu.Lock()
+		}
+		if s.closed {
+			s.mu.Unlock()
+			return
+		}
+		ev := s.pending[0]
+		copy(s.pending, s.pending[1:])
+		s.pending[len(s.pending)-1] = Event{}
+		s.pending = s.pending[:len(s.pending)-1]
+		s.mu.Unlock()
+
 		select {
-		case s.ch <- item:
-		default:
+		case s.ch <- ev:
+		case <-s.stop:
+			return
 		}
 	}
 }
@@ -234,9 +275,15 @@ func (s *subscriber) close() {
 	s.mu.Lock()
 	if !s.closed {
 		s.closed = true
-		close(s.ch)
+		if s.stop != nil {
+			close(s.stop)
+		}
 	}
+	done := s.pumpDone
 	s.mu.Unlock()
+	if done != nil {
+		<-done
+	}
 }
 
 func (s *subscriber) wantsChannel(channelID string) bool {
@@ -296,73 +343,226 @@ func (h *Hub) snapshotSubscribersLocked() []*subscriber {
 	return subs
 }
 
-// Heartbeat records or refreshes a member's presence and returns their
-// resulting [Status]. Passing StatusOffline removes the member immediately
-// (equivalent to [Hub.Leave]).
-func (h *Hub) Heartbeat(member Member) Status {
+type fanoutKind uint8
+
+const (
+	fanoutKindPresence fanoutKind = iota
+	fanoutKindChannelPresence
+	fanoutKindTyping
+)
+
+type fanoutJob struct {
+	kind       fanoutKind
+	channelID  string
+	members    []Member
+	maxMembers int
+	typing     []TypingEntry
+	subs       []*subscriber
+}
+
+func (h *Hub) enqueueFanoutLocked(jobs ...fanoutJob) bool {
+	if len(jobs) == 0 {
+		return false
+	}
+	h.dispatchMu.Lock()
+	h.fanoutQueue = append(h.fanoutQueue, jobs...)
+	becomeDrainer := !h.draining
+	if becomeDrainer {
+		h.draining = true
+		h.drainDone = make(chan struct{})
+	}
+	h.dispatchMu.Unlock()
+	return becomeDrainer
+}
+
+func (h *Hub) drainFanout() {
+	for {
+		h.dispatchMu.Lock()
+		if len(h.fanoutQueue) == 0 {
+			h.draining = false
+			done := h.drainDone
+			h.drainDone = nil
+			h.dispatchMu.Unlock()
+			if done != nil {
+				close(done)
+			}
+			return
+		}
+		job := h.fanoutQueue[0]
+		h.fanoutQueue[0] = fanoutJob{}
+		h.fanoutQueue = h.fanoutQueue[1:]
+		if len(h.fanoutQueue) == 0 && cap(h.fanoutQueue) > 64 {
+			h.fanoutQueue = nil
+		}
+		h.dispatchMu.Unlock()
+
+		switch job.kind {
+		case fanoutKindPresence:
+			fanoutPresence(job.members, job.maxMembers, job.subs)
+		case fanoutKindChannelPresence:
+			fanoutChannelPresence(job.channelID, job.members, job.subs)
+		case fanoutKindTyping:
+			fanoutTyping(job.channelID, job.typing, job.subs)
+		}
+	}
+}
+
+func validateMeta(meta map[string]any) error {
+	if len(meta) == 0 {
+		return nil
+	}
+	if _, err := json.Marshal(meta); err != nil {
+		return fmt.Errorf("presence: member meta is not JSON-serializable: %w", err)
+	}
+	return nil
+}
+
+func (h *Hub) lazyEvictGateLocked() time.Duration {
+	gate := DefaultEvictInterval
+	if h.cfg.TypingTTL > 0 && h.cfg.TypingTTL < gate {
+		gate = h.cfg.TypingTTL
+	}
+	if h.cfg.OnlineWindow > 0 && h.cfg.OnlineWindow < gate {
+		gate = h.cfg.OnlineWindow
+	}
+	return gate
+}
+
+func (h *Hub) hasExpiredLocked(now time.Time) bool {
+	for _, rec := range h.members {
+		if computeStatus(rec, now, h.cfg) == StatusOffline {
+			return true
+		}
+	}
+	for _, roster := range h.channelMembers {
+		for _, rec := range roster {
+			if computeStatus(rec, now, h.cfg) == StatusOffline {
+				return true
+			}
+		}
+	}
+	for _, entries := range h.typing {
+		for _, entry := range entries {
+			if !now.Before(entry.ExpiresAt) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (h *Hub) maybeLazyEvict(now time.Time) {
+	h.mu.RLock()
+	if h.closed || h.cfg.EvictInterval >= 0 {
+		h.mu.RUnlock()
+		return
+	}
+	if !h.lastLazyEvict.IsZero() && now.Sub(h.lastLazyEvict) < h.lazyEvictGateLocked() {
+		h.mu.RUnlock()
+		return
+	}
+	expired := h.hasExpiredLocked(now)
+	h.mu.RUnlock()
+	if expired {
+		h.EvictNow()
+	}
+}
+
+// HeartbeatChecked records or refreshes a member's presence after validating
+// that Member.Meta is JSON-serializable. On validation error, previously stored
+// state is left unchanged.
+func (h *Hub) HeartbeatChecked(member Member) (Status, error) {
 	if member.ID == "" {
-		return StatusOffline
+		return StatusOffline, nil
 	}
 	if member.Status == StatusOffline {
 		h.Leave(member.ID)
-		return StatusOffline
+		return StatusOffline, nil
+	}
+	if err := validateMeta(member.Meta); err != nil {
+		return h.StatusOf(member.ID), err
 	}
 
-	h.fanoutMu.Lock()
-	defer h.fanoutMu.Unlock()
+	cloned := cloneMember(member)
 
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
-		return StatusOffline
+		return StatusOffline, nil
 	}
 	h.ensureMapsLocked()
 
 	now := h.nowLocked()
-	if member.LastSeenAt.IsZero() {
-		member.LastSeenAt = now
+	if h.lastLazyEvict.IsZero() {
+		h.lastLazyEvict = now
+	}
+	shouldLazy := h.cfg.EvictInterval < 0 && now.Sub(h.lastLazyEvict) >= h.lazyEvictGateLocked()
+
+	if cloned.LastSeenAt.IsZero() {
+		cloned.LastSeenAt = now
 	} else {
-		member.LastSeenAt = member.LastSeenAt.UTC()
+		cloned.LastSeenAt = cloned.LastSeenAt.UTC()
 	}
 
 	rec := &memberRecord{
-		member:     cloneMember(member),
+		member:     cloned,
 		forcedAway: member.Status == StatusAway,
 	}
 	status := computeStatus(rec, now, h.cfg)
 	if status == StatusOffline {
 		_, existed := h.members[member.ID]
 		delete(h.members, member.ID)
-		var baseMembers []Member
-		var subs []*subscriber
-		maxMembers := h.cfg.MaxSnapshotMembers
+		var drain bool
 		if existed && len(h.subscribers) > 0 {
-			baseMembers = h.visibleMembersLocked(now)
-			subs = h.snapshotSubscribersLocked()
+			drain = h.enqueueFanoutLocked(fanoutJob{
+				kind:       fanoutKindPresence,
+				members:    h.visibleMembersLocked(now),
+				maxMembers: h.cfg.MaxSnapshotMembers,
+				subs:       h.snapshotSubscribersLocked(),
+			})
 		}
 		h.mu.Unlock()
-		if len(subs) > 0 {
-			fanoutPresence(baseMembers, maxMembers, subs)
+		if drain {
+			h.drainFanout()
 		}
-		return StatusOffline
+		if shouldLazy {
+			h.maybeLazyEvict(now)
+		}
+		return StatusOffline, nil
 	}
 	rec.member.Status = status
 
 	prev, existed := h.members[member.ID]
-	changed := !existed || !sameVisibleMember(prev.member, rec.member)
+	changed := !existed ||
+		computeStatus(prev, now, h.cfg) != status ||
+		!sameVisibleMember(prev.member, rec.member)
 	h.members[member.ID] = rec
-	var baseMembers []Member
-	var subs []*subscriber
-	maxMembers := h.cfg.MaxSnapshotMembers
+	var drain bool
 	if changed && len(h.subscribers) > 0 {
-		baseMembers = h.visibleMembersLocked(now)
-		subs = h.snapshotSubscribersLocked()
+		drain = h.enqueueFanoutLocked(fanoutJob{
+			kind:       fanoutKindPresence,
+			members:    h.visibleMembersLocked(now),
+			maxMembers: h.cfg.MaxSnapshotMembers,
+			subs:       h.snapshotSubscribersLocked(),
+		})
 	}
 	h.mu.Unlock()
 
-	if len(subs) > 0 {
-		fanoutPresence(baseMembers, maxMembers, subs)
+	if drain {
+		h.drainFanout()
 	}
+	if shouldLazy {
+		h.maybeLazyEvict(now)
+	}
+	return status, nil
+}
+
+// Heartbeat records or refreshes a member's presence and returns their
+// resulting [Status]. Passing StatusOffline removes the member immediately
+// (equivalent to [Hub.Leave]). If Member.Meta is not JSON-serializable, the
+// update is ignored and previously stored state is left unchanged.
+func (h *Hub) Heartbeat(member Member) Status {
+	status, _ := h.HeartbeatChecked(member)
 	return status
 }
 
@@ -383,9 +583,6 @@ func (h *Hub) Leave(userID string) {
 		return
 	}
 
-	h.fanoutMu.Lock()
-	defer h.fanoutMu.Unlock()
-
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
@@ -399,18 +596,19 @@ func (h *Hub) Leave(userID string) {
 		subs = h.snapshotSubscribersLocked()
 	}
 
-	var sendPresence bool
-	var baseMembers []Member
-	maxMembers := h.cfg.MaxSnapshotMembers
+	var jobs []fanoutJob
 	if _, existed := h.members[userID]; existed {
 		delete(h.members, userID)
 		if hasSubs {
-			sendPresence = true
-			baseMembers = h.visibleMembersLocked(now)
+			jobs = append(jobs, fanoutJob{
+				kind:       fanoutKindPresence,
+				members:    h.visibleMembersLocked(now),
+				maxMembers: h.cfg.MaxSnapshotMembers,
+				subs:       subs,
+			})
 		}
 	}
 
-	var chUpdates []channelFanout
 	for channelID, roster := range h.channelMembers {
 		if _, existed := roster[userID]; existed {
 			delete(roster, userID)
@@ -418,15 +616,16 @@ func (h *Hub) Leave(userID string) {
 				delete(h.channelMembers, channelID)
 			}
 			if hasSubs {
-				chUpdates = append(chUpdates, channelFanout{
+				jobs = append(jobs, fanoutJob{
+					kind:      fanoutKindChannelPresence,
 					channelID: channelID,
 					members:   h.channelMembersLocked(channelID, now, nil),
+					subs:      subs,
 				})
 			}
 		}
 	}
 
-	var typingUpdates []typingFanout
 	for channelID, entries := range h.typing {
 		if _, existed := entries[userID]; existed {
 			delete(entries, userID)
@@ -434,63 +633,74 @@ func (h *Hub) Leave(userID string) {
 				delete(h.typing, channelID)
 			}
 			if hasSubs {
-				typingUpdates = append(typingUpdates, typingFanout{
+				jobs = append(jobs, fanoutJob{
+					kind:      fanoutKindTyping,
 					channelID: channelID,
-					entries:   h.typingInLocked(channelID, now),
+					typing:    h.typingInLocked(channelID, now),
+					subs:      subs,
 				})
 			}
 		}
 	}
+	drain := h.enqueueFanoutLocked(jobs...)
 	h.mu.Unlock()
 
-	if sendPresence {
-		fanoutPresence(baseMembers, maxMembers, subs)
-	}
-	for _, u := range chUpdates {
-		fanoutChannelPresence(u.channelID, u.members, subs)
-	}
-	for _, u := range typingUpdates {
-		fanoutTyping(u.channelID, u.entries, subs)
+	if drain {
+		h.drainFanout()
 	}
 }
 
-// HeartbeatChannel records or refreshes a member's presence within a specific
-// room/event channel (e.g. live event chat or coworking room).
-func (h *Hub) HeartbeatChannel(channelID string, member Member) Status {
+// HeartbeatChannelChecked records or refreshes a member's presence within a
+// specific room/event channel after validating that Member.Meta is
+// JSON-serializable. On validation error, previously stored state is unchanged.
+func (h *Hub) HeartbeatChannelChecked(channelID string, member Member) (Status, error) {
 	if channelID == "" || member.ID == "" {
-		return StatusOffline
+		return StatusOffline, nil
 	}
 	if member.Status == StatusOffline {
 		h.LeaveChannel(channelID, member.ID)
-		return StatusOffline
+		return StatusOffline, nil
+	}
+	if err := validateMeta(member.Meta); err != nil {
+		h.mu.RLock()
+		cur := StatusOffline
+		if roster, ok := h.channelMembers[channelID]; ok {
+			if prev, ok := roster[member.ID]; ok {
+				cur = computeStatus(prev, h.nowLocked(), h.cfg)
+			}
+		}
+		h.mu.RUnlock()
+		return cur, err
 	}
 
-	h.fanoutMu.Lock()
-	defer h.fanoutMu.Unlock()
+	cloned := cloneMember(member)
 
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
-		return StatusOffline
+		return StatusOffline, nil
 	}
 	h.ensureMapsLocked()
 
 	now := h.nowLocked()
-	if member.LastSeenAt.IsZero() {
-		member.LastSeenAt = now
+	if h.lastLazyEvict.IsZero() {
+		h.lastLazyEvict = now
+	}
+	shouldLazy := h.cfg.EvictInterval < 0 && now.Sub(h.lastLazyEvict) >= h.lazyEvictGateLocked()
+
+	if cloned.LastSeenAt.IsZero() {
+		cloned.LastSeenAt = now
 	} else {
-		member.LastSeenAt = member.LastSeenAt.UTC()
+		cloned.LastSeenAt = cloned.LastSeenAt.UTC()
 	}
 
 	rec := &memberRecord{
-		member:     cloneMember(member),
+		member:     cloned,
 		forcedAway: member.Status == StatusAway,
 	}
 	status := computeStatus(rec, now, h.cfg)
 	if status == StatusOffline {
-		var sendCh bool
-		var chMembers []Member
-		var subs []*subscriber
+		var drain bool
 		if roster, ok := h.channelMembers[channelID]; ok {
 			if _, existed := roster[member.ID]; existed {
 				delete(roster, member.ID)
@@ -498,17 +708,23 @@ func (h *Hub) HeartbeatChannel(channelID string, member Member) Status {
 					delete(h.channelMembers, channelID)
 				}
 				if len(h.subscribers) > 0 {
-					sendCh = true
-					chMembers = h.channelMembersLocked(channelID, now, nil)
-					subs = h.snapshotSubscribersLocked()
+					drain = h.enqueueFanoutLocked(fanoutJob{
+						kind:      fanoutKindChannelPresence,
+						channelID: channelID,
+						members:   h.channelMembersLocked(channelID, now, nil),
+						subs:      h.snapshotSubscribersLocked(),
+					})
 				}
 			}
 		}
 		h.mu.Unlock()
-		if sendCh {
-			fanoutChannelPresence(channelID, chMembers, subs)
+		if drain {
+			h.drainFanout()
 		}
-		return StatusOffline
+		if shouldLazy {
+			h.maybeLazyEvict(now)
+		}
+		return StatusOffline, nil
 	}
 	rec.member.Status = status
 
@@ -518,21 +734,35 @@ func (h *Hub) HeartbeatChannel(channelID string, member Member) Status {
 		h.channelMembers[channelID] = roster
 	}
 	prev, existed := roster[member.ID]
-	changed := !existed || !sameVisibleMember(prev.member, rec.member)
+	changed := !existed ||
+		computeStatus(prev, now, h.cfg) != status ||
+		!sameVisibleMember(prev.member, rec.member)
 	roster[member.ID] = rec
-	var sendCh bool
-	var chMembers []Member
-	var subs []*subscriber
+	var drain bool
 	if changed && len(h.subscribers) > 0 {
-		sendCh = true
-		chMembers = h.channelMembersLocked(channelID, now, nil)
-		subs = h.snapshotSubscribersLocked()
+		drain = h.enqueueFanoutLocked(fanoutJob{
+			kind:      fanoutKindChannelPresence,
+			channelID: channelID,
+			members:   h.channelMembersLocked(channelID, now, nil),
+			subs:      h.snapshotSubscribersLocked(),
+		})
 	}
 	h.mu.Unlock()
 
-	if sendCh {
-		fanoutChannelPresence(channelID, chMembers, subs)
+	if drain {
+		h.drainFanout()
 	}
+	if shouldLazy {
+		h.maybeLazyEvict(now)
+	}
+	return status, nil
+}
+
+// HeartbeatChannel records or refreshes a member's presence within a specific
+// room/event channel (e.g. live event chat or coworking room). If Member.Meta
+// is not JSON-serializable, the update is ignored.
+func (h *Hub) HeartbeatChannel(channelID string, member Member) Status {
+	status, _ := h.HeartbeatChannelChecked(channelID, member)
 	return status
 }
 
@@ -541,9 +771,6 @@ func (h *Hub) LeaveChannel(channelID, userID string) {
 	if channelID == "" || userID == "" {
 		return
 	}
-
-	h.fanoutMu.Lock()
-	defer h.fanoutMu.Unlock()
 
 	h.mu.Lock()
 	if h.closed {
@@ -563,16 +790,19 @@ func (h *Hub) LeaveChannel(channelID, userID string) {
 	if len(roster) == 0 {
 		delete(h.channelMembers, channelID)
 	}
-	var chMembers []Member
-	var subs []*subscriber
+	var drain bool
 	if len(h.subscribers) > 0 {
-		chMembers = h.channelMembersLocked(channelID, h.nowLocked(), nil)
-		subs = h.snapshotSubscribersLocked()
+		drain = h.enqueueFanoutLocked(fanoutJob{
+			kind:      fanoutKindChannelPresence,
+			channelID: channelID,
+			members:   h.channelMembersLocked(channelID, h.nowLocked(), nil),
+			subs:      h.snapshotSubscribersLocked(),
+		})
 	}
 	h.mu.Unlock()
 
-	if len(subs) > 0 {
-		fanoutChannelPresence(channelID, chMembers, subs)
+	if drain {
+		h.drainFanout()
 	}
 }
 
@@ -583,8 +813,14 @@ func (h *Hub) ChannelMembers(channelID string) []Member {
 		return []Member{}
 	}
 	h.mu.RLock()
-	defer h.mu.RUnlock()
-	return h.channelMembersLocked(channelID, h.nowLocked(), nil)
+	now := h.nowLocked()
+	lazy := h.cfg.EvictInterval < 0 && !h.closed
+	out, sawExpired := h.channelMembersWithExpiryLocked(channelID, now, nil)
+	h.mu.RUnlock()
+	if lazy && sawExpired {
+		h.maybeLazyEvict(now)
+	}
+	return out
 }
 
 // StatusOf returns the current presence [Status] for userID.
@@ -593,12 +829,19 @@ func (h *Hub) StatusOf(userID string) Status {
 		return StatusOffline
 	}
 	h.mu.RLock()
-	defer h.mu.RUnlock()
+	now := h.nowLocked()
+	lazy := h.cfg.EvictInterval < 0 && !h.closed
 	rec, ok := h.members[userID]
 	if !ok {
+		h.mu.RUnlock()
 		return StatusOffline
 	}
-	return computeStatus(rec, h.nowLocked(), h.cfg)
+	status := computeStatus(rec, now, h.cfg)
+	h.mu.RUnlock()
+	if lazy && status == StatusOffline {
+		h.maybeLazyEvict(now)
+	}
+	return status
 }
 
 // IsOnline reports whether userID is currently in [StatusOnline].
@@ -615,15 +858,25 @@ func (h *Hub) IsActive(userID string) bool {
 // deterministically by case-insensitive name then ID.
 func (h *Hub) OnlineMembers() []Member {
 	h.mu.RLock()
-	defer h.mu.RUnlock()
 	now := h.nowLocked()
+	lazy := h.cfg.EvictInterval < 0 && !h.closed
+	sawExpired := false
 	out := make([]Member, 0, len(h.members))
 	for _, rec := range h.members {
-		if computeStatus(rec, now, h.cfg) == StatusOnline {
+		status := computeStatus(rec, now, h.cfg)
+		if status == StatusOffline {
+			sawExpired = true
+			continue
+		}
+		if status == StatusOnline {
 			m := cloneMember(rec.member)
 			m.Status = StatusOnline
 			out = append(out, m)
 		}
+	}
+	h.mu.RUnlock()
+	if lazy && sawExpired {
+		h.maybeLazyEvict(now)
 	}
 	sortMembers(out)
 	return out
@@ -633,32 +886,36 @@ func (h *Hub) OnlineMembers() []Member {
 // sorted deterministically by case-insensitive name then ID.
 func (h *Hub) VisibleMembers() []Member {
 	h.mu.RLock()
-	defer h.mu.RUnlock()
 	now := h.nowLocked()
-	out := make([]Member, 0, len(h.members))
-	for _, rec := range h.members {
-		status := computeStatus(rec, now, h.cfg)
-		if status == StatusOffline {
-			continue
-		}
-		m := cloneMember(rec.member)
-		m.Status = status
-		out = append(out, m)
+	lazy := h.cfg.EvictInterval < 0 && !h.closed
+	out, sawExpired := h.visibleMembersWithExpiryLocked(now)
+	h.mu.RUnlock()
+	if lazy && sawExpired {
+		h.maybeLazyEvict(now)
 	}
-	sortMembers(out)
 	return out
 }
 
 // Count returns the number of members currently in [StatusOnline].
 func (h *Hub) Count() int {
 	h.mu.RLock()
-	defer h.mu.RUnlock()
 	now := h.nowLocked()
+	lazy := h.cfg.EvictInterval < 0 && !h.closed
+	sawExpired := false
 	n := 0
 	for _, rec := range h.members {
-		if computeStatus(rec, now, h.cfg) == StatusOnline {
+		status := computeStatus(rec, now, h.cfg)
+		if status == StatusOffline {
+			sawExpired = true
+			continue
+		}
+		if status == StatusOnline {
 			n++
 		}
+	}
+	h.mu.RUnlock()
+	if lazy && sawExpired {
+		h.maybeLazyEvict(now)
 	}
 	return n
 }
@@ -666,13 +923,20 @@ func (h *Hub) Count() int {
 // VisibleCount returns the number of visible ([StatusOnline] + [StatusAway]) members.
 func (h *Hub) VisibleCount() int {
 	h.mu.RLock()
-	defer h.mu.RUnlock()
 	now := h.nowLocked()
+	lazy := h.cfg.EvictInterval < 0 && !h.closed
+	sawExpired := false
 	n := 0
 	for _, rec := range h.members {
-		if computeStatus(rec, now, h.cfg) != StatusOffline {
-			n++
+		if computeStatus(rec, now, h.cfg) == StatusOffline {
+			sawExpired = true
+			continue
 		}
+		n++
+	}
+	h.mu.RUnlock()
+	if lazy && sawExpired {
+		h.maybeLazyEvict(now)
 	}
 	return n
 }
@@ -682,10 +946,15 @@ func (h *Hub) VisibleCount() int {
 // WithMemberFilter) may be passed.
 func (h *Hub) Snapshot(opts ...SubscribeOption) Snapshot {
 	h.mu.RLock()
+	now := h.nowLocked()
+	lazy := h.cfg.EvictInterval < 0 && !h.closed
 	o := defaultSubscribeOptions(h.cfg)
-	baseMembers := h.visibleMembersLocked(h.nowLocked())
+	baseMembers, sawExpired := h.visibleMembersWithExpiryLocked(now)
 	maxMembers := h.cfg.MaxSnapshotMembers
 	h.mu.RUnlock()
+	if lazy && sawExpired {
+		h.maybeLazyEvict(now)
+	}
 
 	for _, fn := range opts {
 		if fn != nil {
@@ -704,9 +973,6 @@ func (h *Hub) SetTyping(channelID, userID, userName string, ttl time.Duration) {
 		return
 	}
 
-	h.fanoutMu.Lock()
-	defer h.fanoutMu.Unlock()
-
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
@@ -715,6 +981,11 @@ func (h *Hub) SetTyping(channelID, userID, userName string, ttl time.Duration) {
 	h.ensureMapsLocked()
 
 	now := h.nowLocked()
+	if h.lastLazyEvict.IsZero() {
+		h.lastLazyEvict = now
+	}
+	shouldLazy := h.cfg.EvictInterval < 0 && now.Sub(h.lastLazyEvict) >= h.lazyEvictGateLocked()
+
 	if ttl <= 0 {
 		ttl = h.cfg.TypingTTL
 	}
@@ -733,16 +1004,22 @@ func (h *Hub) SetTyping(channelID, userID, userName string, ttl time.Duration) {
 		TypingAt:  now,
 		ExpiresAt: now.Add(ttl),
 	}
-	var typingBase []TypingEntry
-	var subs []*subscriber
+	var drain bool
 	if len(h.subscribers) > 0 {
-		typingBase = h.typingInLocked(channelID, now)
-		subs = h.snapshotSubscribersLocked()
+		drain = h.enqueueFanoutLocked(fanoutJob{
+			kind:      fanoutKindTyping,
+			channelID: channelID,
+			typing:    h.typingInLocked(channelID, now),
+			subs:      h.snapshotSubscribersLocked(),
+		})
 	}
 	h.mu.Unlock()
 
-	if len(subs) > 0 {
-		fanoutTyping(channelID, typingBase, subs)
+	if drain {
+		h.drainFanout()
+	}
+	if shouldLazy {
+		h.maybeLazyEvict(now)
 	}
 }
 
@@ -752,9 +1029,6 @@ func (h *Hub) ClearTyping(channelID, userID string) {
 	if channelID == "" || userID == "" {
 		return
 	}
-
-	h.fanoutMu.Lock()
-	defer h.fanoutMu.Unlock()
 
 	h.mu.Lock()
 	if h.closed {
@@ -775,16 +1049,19 @@ func (h *Hub) ClearTyping(channelID, userID string) {
 	if len(entries) == 0 {
 		delete(h.typing, channelID)
 	}
-	var typingBase []TypingEntry
-	var subs []*subscriber
+	var drain bool
 	if len(h.subscribers) > 0 {
-		typingBase = h.typingInLocked(channelID, h.nowLocked())
-		subs = h.snapshotSubscribersLocked()
+		drain = h.enqueueFanoutLocked(fanoutJob{
+			kind:      fanoutKindTyping,
+			channelID: channelID,
+			typing:    h.typingInLocked(channelID, h.nowLocked()),
+			subs:      h.snapshotSubscribersLocked(),
+		})
 	}
 	h.mu.Unlock()
 
-	if len(subs) > 0 {
-		fanoutTyping(channelID, typingBase, subs)
+	if drain {
+		h.drainFanout()
 	}
 }
 
@@ -795,8 +1072,14 @@ func (h *Hub) TypingIn(channelID string) []TypingEntry {
 		return []TypingEntry{}
 	}
 	h.mu.RLock()
-	defer h.mu.RUnlock()
-	return h.typingInLocked(channelID, h.nowLocked())
+	now := h.nowLocked()
+	lazy := h.cfg.EvictInterval < 0 && !h.closed
+	out, sawExpired := h.typingInWithExpiryLocked(channelID, now)
+	h.mu.RUnlock()
+	if lazy && sawExpired {
+		h.maybeLazyEvict(now)
+	}
+	return out
 }
 
 // Subscribe registers a real-time subscriber on the hub. Call the returned
@@ -827,17 +1110,13 @@ func (h *Hub) subscribeInternal(captureInitial bool, opts ...SubscribeOption) (*
 	if bufSize <= 0 {
 		bufSize = DefaultSubscriberBuffer
 	}
-	sub := &subscriber{
-		opts: o,
-		ch:   make(chan Event, bufSize),
-	}
 	if h.closed {
-		sub.close()
+		sub := newSubscriber(0, o, bufSize, true)
 		h.mu.Unlock()
 		return &Subscription{sub: sub, cancel: func() {}}, nil
 	}
 	h.nextSubID++
-	sub.id = h.nextSubID
+	sub := newSubscriber(h.nextSubID, o, bufSize, false)
 	h.subscribers[sub.id] = sub
 
 	var (
@@ -858,12 +1137,14 @@ func (h *Hub) subscribeInternal(captureInitial bool, opts ...SubscribeOption) (*
 			}
 			slices.Sort(channels)
 			for _, ch := range channels {
-				if members := h.channelMembersLocked(ch, now, nil); len(members) > 0 {
-					chBases = append(chBases, channelFanout{channelID: ch, members: members})
-				}
-				if typing := h.typingInLocked(ch, now); len(typing) > 0 {
-					typingBases = append(typingBases, typingFanout{channelID: ch, entries: typing})
-				}
+				chBases = append(chBases, channelFanout{
+					channelID: ch,
+					members:   h.channelMembersLocked(ch, now, nil),
+				})
+				typingBases = append(typingBases, typingFanout{
+					channelID: ch,
+					entries:   h.typingInLocked(ch, now),
+				})
 			}
 		}
 	}
@@ -890,29 +1171,26 @@ func (h *Hub) subscribeInternal(captureInitial bool, opts ...SubscribeOption) (*
 		}
 		for _, ch := range chBases {
 			members := filterMemberSlice(ch.members, sub)
-			if len(members) > 0 {
-				initial = append(initial, Event{
-					Type:      EventChannelPresence,
+			initial = append(initial, Event{
+				Type:      EventChannelPresence,
+				ChannelID: ch.channelID,
+				ChannelSnapshot: &ChannelSnapshot{
 					ChannelID: ch.channelID,
-					ChannelSnapshot: &ChannelSnapshot{
-						ChannelID: ch.channelID,
-						Members:   members,
-						Count:     len(members),
-					},
-				})
-			}
+					Members:   members,
+					Count:     len(members),
+				},
+			})
 		}
 		for _, tp := range typingBases {
-			if typing := sub.filterTyping(tp.entries); len(typing) > 0 {
-				initial = append(initial, Event{
-					Type:      EventTyping,
+			typing := sub.filterTyping(tp.entries)
+			initial = append(initial, Event{
+				Type:      EventTyping,
+				ChannelID: tp.channelID,
+				Typing: &TypingUpdate{
 					ChannelID: tp.channelID,
-					Typing: &TypingUpdate{
-						ChannelID: tp.channelID,
-						Typing:    typing,
-					},
-				})
-			}
+					Typing:    typing,
+				},
+			})
 		}
 	}
 
@@ -923,9 +1201,6 @@ func (h *Hub) subscribeInternal(captureInitial bool, opts ...SubscribeOption) (*
 // indicators, transitioning online members to away when OnlineWindow elapses
 // and removing offline/expired entries, broadcasting changes to subscribers.
 func (h *Hub) EvictNow() (evictedMembers, evictedTyping int) {
-	h.fanoutMu.Lock()
-	defer h.fanoutMu.Unlock()
-
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
@@ -933,11 +1208,14 @@ func (h *Hub) EvictNow() (evictedMembers, evictedTyping int) {
 	}
 
 	now := h.nowLocked()
+	h.lastLazyEvict = now
 	hasSubs := len(h.subscribers) > 0
 	var subs []*subscriber
 	if hasSubs {
 		subs = h.snapshotSubscribersLocked()
 	}
+
+	var jobs []fanoutJob
 
 	presenceChanged := false
 	for id, rec := range h.members {
@@ -951,13 +1229,15 @@ func (h *Hub) EvictNow() (evictedMembers, evictedTyping int) {
 			presenceChanged = true
 		}
 	}
-	var baseMembers []Member
-	maxMembers := h.cfg.MaxSnapshotMembers
 	if presenceChanged && hasSubs {
-		baseMembers = h.visibleMembersLocked(now)
+		jobs = append(jobs, fanoutJob{
+			kind:       fanoutKindPresence,
+			members:    h.visibleMembersLocked(now),
+			maxMembers: h.cfg.MaxSnapshotMembers,
+			subs:       subs,
+		})
 	}
 
-	var chUpdates []channelFanout
 	for channelID, roster := range h.channelMembers {
 		chChanged := false
 		for id, rec := range roster {
@@ -975,14 +1255,15 @@ func (h *Hub) EvictNow() (evictedMembers, evictedTyping int) {
 			delete(h.channelMembers, channelID)
 		}
 		if chChanged && hasSubs {
-			chUpdates = append(chUpdates, channelFanout{
+			jobs = append(jobs, fanoutJob{
+				kind:      fanoutKindChannelPresence,
 				channelID: channelID,
 				members:   h.channelMembersLocked(channelID, now, nil),
+				subs:      subs,
 			})
 		}
 	}
 
-	var typingUpdates []typingFanout
 	for channelID, entries := range h.typing {
 		typingChanged := false
 		for userID, entry := range entries {
@@ -996,32 +1277,36 @@ func (h *Hub) EvictNow() (evictedMembers, evictedTyping int) {
 			delete(h.typing, channelID)
 		}
 		if typingChanged && hasSubs {
-			typingUpdates = append(typingUpdates, typingFanout{
+			jobs = append(jobs, fanoutJob{
+				kind:      fanoutKindTyping,
 				channelID: channelID,
-				entries:   h.typingInLocked(channelID, now),
+				typing:    h.typingInLocked(channelID, now),
+				subs:      subs,
 			})
 		}
 	}
+	drain := h.enqueueFanoutLocked(jobs...)
 	h.mu.Unlock()
 
-	if presenceChanged && hasSubs {
-		fanoutPresence(baseMembers, maxMembers, subs)
-	}
-	for _, u := range chUpdates {
-		fanoutChannelPresence(u.channelID, u.members, subs)
-	}
-	for _, u := range typingUpdates {
-		fanoutTyping(u.channelID, u.entries, subs)
+	if drain {
+		h.drainFanout()
 	}
 
 	return evictedMembers, evictedTyping
 }
 
 func (h *Hub) visibleMembersLocked(now time.Time) []Member {
+	members, _ := h.visibleMembersWithExpiryLocked(now)
+	return members
+}
+
+func (h *Hub) visibleMembersWithExpiryLocked(now time.Time) ([]Member, bool) {
 	members := make([]Member, 0, len(h.members))
+	sawExpired := false
 	for _, rec := range h.members {
 		status := computeStatus(rec, now, h.cfg)
 		if status == StatusOffline {
+			sawExpired = true
 			continue
 		}
 		m := cloneMember(rec.member)
@@ -1029,17 +1314,29 @@ func (h *Hub) visibleMembersLocked(now time.Time) []Member {
 		members = append(members, m)
 	}
 	sortMembers(members)
-	return members
+	return members, sawExpired
 }
 
 func buildSnapshotFromBase(base []Member, maxSnapshotMembers int, sub *subscriber) Snapshot {
-	members := make([]Member, 0, len(base))
+	memberCap := len(base)
+	if maxSnapshotMembers > 0 && maxSnapshotMembers < memberCap {
+		memberCap = maxSnapshotMembers
+	}
+	members := make([]Member, 0, memberCap)
 	presence := make([]PresenceEntry, 0, len(base))
+	hasCustomFilter := sub != nil && sub.opts.memberFilter != nil
 	for _, m := range base {
-		if sub != nil && !sub.filterMember(m) {
-			continue
+		if sub != nil {
+			if _, excluded := sub.opts.excludeUsers[m.ID]; excluded {
+				continue
+			}
+			if hasCustomFilter && !sub.opts.memberFilter(cloneMember(m)) {
+				continue
+			}
 		}
-		members = append(members, cloneMember(m))
+		if maxSnapshotMembers <= 0 || len(members) < maxSnapshotMembers {
+			members = append(members, cloneMember(m))
+		}
 		presence = append(presence, PresenceEntry{
 			ID:       m.ID,
 			IsMobile: m.IsMobile,
@@ -1049,9 +1346,6 @@ func buildSnapshotFromBase(base []Member, maxSnapshotMembers int, sub *subscribe
 	slices.SortFunc(presence, func(a, b PresenceEntry) int {
 		return cmp.Compare(a.ID, b.ID)
 	})
-	if maxSnapshotMembers > 0 && len(members) > maxSnapshotMembers {
-		members = members[:maxSnapshotMembers]
-	}
 	return Snapshot{
 		Members:  members,
 		Presence: presence,
@@ -1061,9 +1355,15 @@ func buildSnapshotFromBase(base []Member, maxSnapshotMembers int, sub *subscribe
 
 func filterMemberSlice(base []Member, sub *subscriber) []Member {
 	out := make([]Member, 0, len(base))
+	hasCustomFilter := sub != nil && sub.opts.memberFilter != nil
 	for _, m := range base {
-		if sub != nil && !sub.filterMember(m) {
-			continue
+		if sub != nil {
+			if _, excluded := sub.opts.excludeUsers[m.ID]; excluded {
+				continue
+			}
+			if hasCustomFilter && !sub.opts.memberFilter(cloneMember(m)) {
+				continue
+			}
 		}
 		out = append(out, cloneMember(m))
 	}
@@ -1071,14 +1371,21 @@ func filterMemberSlice(base []Member, sub *subscriber) []Member {
 }
 
 func (h *Hub) channelMembersLocked(channelID string, now time.Time, sub *subscriber) []Member {
+	out, _ := h.channelMembersWithExpiryLocked(channelID, now, sub)
+	return out
+}
+
+func (h *Hub) channelMembersWithExpiryLocked(channelID string, now time.Time, sub *subscriber) ([]Member, bool) {
 	roster, ok := h.channelMembers[channelID]
 	if !ok {
-		return []Member{}
+		return []Member{}, false
 	}
 	out := make([]Member, 0, len(roster))
+	sawExpired := false
 	for _, rec := range roster {
 		status := computeStatus(rec, now, h.cfg)
 		if status == StatusOffline {
+			sawExpired = true
 			continue
 		}
 		m := cloneMember(rec.member)
@@ -1089,18 +1396,26 @@ func (h *Hub) channelMembersLocked(channelID string, now time.Time, sub *subscri
 		out = append(out, m)
 	}
 	sortMembers(out)
-	return out
+	return out, sawExpired
 }
 
 func (h *Hub) typingInLocked(channelID string, now time.Time) []TypingEntry {
+	out, _ := h.typingInWithExpiryLocked(channelID, now)
+	return out
+}
+
+func (h *Hub) typingInWithExpiryLocked(channelID string, now time.Time) ([]TypingEntry, bool) {
 	entries, ok := h.typing[channelID]
 	if !ok {
-		return []TypingEntry{}
+		return []TypingEntry{}, false
 	}
 	out := make([]TypingEntry, 0, len(entries))
+	sawExpired := false
 	for _, entry := range entries {
 		if now.Before(entry.ExpiresAt) {
 			out = append(out, entry)
+		} else {
+			sawExpired = true
 		}
 	}
 	slices.SortFunc(out, func(a, b TypingEntry) int {
@@ -1109,7 +1424,7 @@ func (h *Hub) typingInLocked(channelID string, now time.Time) []TypingEntry {
 		}
 		return cmp.Compare(a.UserID, b.UserID)
 	})
-	return out
+	return out, sawExpired
 }
 
 func fanoutPresence(base []Member, maxSnapshotMembers int, subs []*subscriber) {
@@ -1215,6 +1530,12 @@ func computeStatus(rec *memberRecord, at time.Time, cfg Config) Status {
 	return StatusOnline
 }
 
+type cloneVisit struct {
+	typ reflect.Type
+	ptr uintptr
+	len int
+}
+
 func cloneMember(m Member) Member {
 	if m.Meta != nil {
 		m.Meta = cloneMetaMap(m.Meta, nil)
@@ -1222,28 +1543,28 @@ func cloneMember(m Member) Member {
 	return m
 }
 
-func cloneMetaMap(src map[string]any, seen map[uintptr]any) map[string]any {
+func cloneMetaMap(src map[string]any, seen map[cloneVisit]any) map[string]any {
 	if src == nil {
 		return nil
 	}
 	rv := reflect.ValueOf(src)
-	ptr := rv.Pointer()
+	key := cloneVisit{typ: rv.Type(), ptr: rv.Pointer()}
 	if seen == nil {
-		seen = make(map[uintptr]any)
-	} else if existing, ok := seen[ptr]; ok {
+		seen = make(map[cloneVisit]any)
+	} else if existing, ok := seen[key]; ok {
 		if cm, ok := existing.(map[string]any); ok {
 			return cm
 		}
 	}
 	dst := make(map[string]any, len(src))
-	seen[ptr] = dst
+	seen[key] = dst
 	for k, v := range src {
 		dst[k] = cloneMetaValue(v, seen)
 	}
 	return dst
 }
 
-func cloneMetaValue(v any, seen map[uintptr]any) any {
+func cloneMetaValue(v any, seen map[cloneVisit]any) any {
 	if v == nil {
 		return nil
 	}
@@ -1262,14 +1583,18 @@ func cloneMetaValue(v any, seen map[uintptr]any) any {
 		}
 		rv := reflect.ValueOf(x)
 		ptr := rv.Pointer()
+		key := cloneVisit{typ: rv.Type(), ptr: ptr, len: len(x)}
 		if ptr != 0 && len(x) > 0 {
-			if existing, ok := seen[ptr]; ok {
+			if existing, ok := seen[key]; ok {
 				return existing
 			}
 		}
 		out := make([]any, len(x))
 		if ptr != 0 && len(x) > 0 {
-			seen[ptr] = out
+			if seen == nil {
+				seen = make(map[cloneVisit]any)
+			}
+			seen[key] = out
 		}
 		for i, elem := range x {
 			out[i] = cloneMetaValue(elem, seen)
@@ -1278,20 +1603,24 @@ func cloneMetaValue(v any, seen map[uintptr]any) any {
 	}
 
 	rv := reflect.ValueOf(v)
+	if seen == nil {
+		seen = make(map[cloneVisit]any)
+	}
 	switch rv.Kind() {
 	case reflect.Slice:
 		if rv.IsNil() {
 			return v
 		}
 		ptr := rv.Pointer()
+		key := cloneVisit{typ: rv.Type(), ptr: ptr, len: rv.Len()}
 		if ptr != 0 && rv.Len() > 0 {
-			if existing, ok := seen[ptr]; ok {
+			if existing, ok := seen[key]; ok {
 				return existing
 			}
 		}
 		cp := reflect.MakeSlice(rv.Type(), rv.Len(), rv.Len())
 		if ptr != 0 && rv.Len() > 0 {
-			seen[ptr] = cp.Interface()
+			seen[key] = cp.Interface()
 		}
 		for i := 0; i < rv.Len(); i++ {
 			elem := rv.Index(i)
@@ -1311,14 +1640,15 @@ func cloneMetaValue(v any, seen map[uintptr]any) any {
 			return v
 		}
 		ptr := rv.Pointer()
+		key := cloneVisit{typ: rv.Type(), ptr: ptr}
 		if ptr != 0 {
-			if existing, ok := seen[ptr]; ok {
+			if existing, ok := seen[key]; ok {
 				return existing
 			}
 		}
 		cp := reflect.MakeMapWithSize(rv.Type(), rv.Len())
 		if ptr != 0 {
-			seen[ptr] = cp.Interface()
+			seen[key] = cp.Interface()
 		}
 		iter := rv.MapRange()
 		for iter.Next() {
@@ -1332,6 +1662,60 @@ func cloneMetaValue(v any, seen map[uintptr]any) any {
 				}
 			}
 			cp.SetMapIndex(iter.Key(), val)
+		}
+		return cp.Interface()
+	case reflect.Pointer:
+		if rv.IsNil() {
+			return v
+		}
+		ptr := rv.Pointer()
+		key := cloneVisit{typ: rv.Type(), ptr: ptr}
+		if existing, ok := seen[key]; ok {
+			return existing
+		}
+		cp := reflect.New(rv.Type().Elem())
+		seen[key] = cp.Interface()
+		clonedElem := cloneMetaValue(rv.Elem().Interface(), seen)
+		if clonedElem != nil {
+			cv := reflect.ValueOf(clonedElem)
+			if cv.Type().AssignableTo(rv.Type().Elem()) {
+				cp.Elem().Set(cv)
+				return cp.Interface()
+			}
+		}
+		cp.Elem().Set(rv.Elem())
+		return cp.Interface()
+	case reflect.Array:
+		cp := reflect.New(rv.Type()).Elem()
+		for i := 0; i < rv.Len(); i++ {
+			elem := rv.Index(i)
+			cloned := cloneMetaValue(elem.Interface(), seen)
+			if cloned != nil {
+				cv := reflect.ValueOf(cloned)
+				if cv.Type().AssignableTo(rv.Type().Elem()) {
+					cp.Index(i).Set(cv)
+					continue
+				}
+			}
+			cp.Index(i).Set(elem)
+		}
+		return cp.Interface()
+	case reflect.Struct:
+		cp := reflect.New(rv.Type()).Elem()
+		cp.Set(rv)
+		rt := rv.Type()
+		for i := 0; i < rv.NumField(); i++ {
+			if !rt.Field(i).IsExported() {
+				continue
+			}
+			fv := rv.Field(i)
+			cloned := cloneMetaValue(fv.Interface(), seen)
+			if cloned != nil {
+				cv := reflect.ValueOf(cloned)
+				if cv.Type().AssignableTo(fv.Type()) {
+					cp.Field(i).Set(cv)
+				}
+			}
 		}
 		return cp.Interface()
 	default:
